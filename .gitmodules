@@ -1,0 +1,20 @@
+[submodule "third_party/PortfolioOptimisers.jl"]
+	path = third_party/PortfolioOptimisers.jl
+	url = https://github.com/dcelisgarza/PortfolioOptimisers.jl
+	branch = main
+	shallow = true
+[submodule "third_party/PyPortfolioOpt"]
+	path = third_party/PyPortfolioOpt
+	url = https://github.com/PyPortfolio/PyPortfolioOpt.git
+	branch = main
+	shallow = true
+[submodule "third_party/Riskfolio-Lib"]
+	path = third_party/Riskfolio-Lib
+	url = https://github.com/dcajasn/Riskfolio-Lib
+	branch = master
+	shallow = true
+[submodule "third_party/PortfolioAnalytics"]
+	path = third_party/PortfolioAnalytics
+	url = https://github.com/braverock/PortfolioAnalytics
+	branch = master
+	shallow = true
