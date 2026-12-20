@@ -1,7 +1,7 @@
 import warnings
 from dataclasses import dataclass
 from dataclasses import fields as _dc_fields
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, TypeAlias, runtime_checkable
 
 import numpy as np
 import pandas as pd
@@ -561,7 +561,7 @@ class MomentConfig:
 # Protocols
 # ─────────────────────────────────────────────────────────────────────────────
 
-type _FitResult = np.ndarray | dict[str, Any]
+_FitResult: TypeAlias = np.ndarray | dict[str, Any]
 
 
 @runtime_checkable
