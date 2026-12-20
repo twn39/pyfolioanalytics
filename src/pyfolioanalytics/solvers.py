@@ -497,7 +497,25 @@ def solve_cla(
 # Measures not in this set require exponential/power cones that HiGHS cannot
 # solve; those will fall back to the two-step heuristic in optimize.py.
 _MILP_SUPPORTED_RISKS: frozenset[str] = frozenset(
-    {"STDDEV", "VARIANCE", "MV", "CVAR", "ES", "MAD", "SEMIVARIANCE", "SEMISTDDEV"}
+    {
+        "STDDEV",
+        "VARIANCE",
+        "VAR",
+        "MV",
+        "CVAR",
+        "ES",
+        "MAD",
+        "SEMIVARIANCE",
+        "SEMISTDDEV",
+        "SEMIDEVIATION",
+        "CDAR",
+        "WR",
+        "WORSTREALIZATION",
+        "MDD",
+        "MAXDRAWDOWN",
+        "ADD",
+        "AVERAGEDRAWDOWN",
+    }
 )
 
 
@@ -505,56 +523,62 @@ def solve_milp_cardinality(
     moments: dict[str, Any],
     constraints: dict[str, Any],
     objectives: list[dict[str, Any]],
-    max_pos: int,
+    max_pos: int | None = None,
     R: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Exact cardinality-constrained portfolio optimisation via MILP/MIQP.
+    """Exact cardinality & buy-in threshold portfolio optimisation via MILP/MIQP.
 
-    Introduces binary selection variables ``z_i ∈ {0,1}`` (z_i = 1 means
-    asset i is held) and big-M linking constraints to enforce
-    ``sum(z_i) <= max_pos`` exactly.  The resulting mixed-integer problem is
-    solved by HiGHS (already a project dependency) via CVXPY.
-
-    Supported risk objectives: StdDev / Variance, CVaR / ES, MAD, SemiVar.
-    Unsupported objectives (EVaR, RLVaR, …) return ``{'weights': None}`` so
-    that the caller can fall back to the two-step heuristic.
-
-    Parameters
-    ----------
-    moments:
-        Dict with keys ``'mu'`` (N,) and ``'sigma'`` (N, N).
-    constraints:
-        Standard constraints dict produced by ``Portfolio.get_constraints()``.
-    objectives:
-        List of objective dicts (same format as ``ConvexOptimizer``).
-    max_pos:
-        Maximum number of non-zero positions.
-    R:
-        Historical returns array (T, N).  Required for CVaR / MAD objectives.
-
-    Returns
-    -------
-    dict
-        ``{'status': str, 'weights': ndarray | None, 'obj_value': float | None,
-           'n_positions': int | None}``.
-        ``weights`` is ``None`` if the solver failed or the risk type is
-        unsupported (caller should fall back).
+    Supports ``max_pos``, ``min_pos``, ``max_pos_long``, ``max_pos_short``, and
+    semi-continuous buy-in threshold ``min_weight``. Uses a single binary vector
+    on the long-only fast path and mutually exclusive ``z_pos + z_neg <= 1``
+    binaries when short positions are allowed.
     """
     n = len(moments["mu"])
-    mu = np.asarray(moments["mu"]).flatten()
-    sigma = np.asarray(moments["sigma"])
+    mu = np.asarray(moments["mu"], dtype=float).flatten()
+    sigma = np.asarray(moments["sigma"], dtype=float)
 
     lb = constraints["min"].values.astype(float)
     ub = constraints["max"].values.astype(float)
     min_sum = float(constraints["min_sum"])
     max_sum = float(constraints["max_sum"])
 
-    # ── Identify risk objective ────────────────────────────────────────────────
-    risk_obj = next((o for o in objectives if o.get("type") == "risk"), None)
+    eff_max_pos = max_pos if max_pos is not None else constraints.get("max_pos")
+    min_pos = constraints.get("min_pos")
+    max_pos_long = constraints.get("max_pos_long")
+    max_pos_short = constraints.get("max_pos_short")
+    raw_min_weight = constraints.get("min_weight")
+    if raw_min_weight is None:
+        theta = np.zeros(n, dtype=float)
+    elif isinstance(raw_min_weight, (int, float)):
+        theta = np.full(n, float(raw_min_weight), dtype=float)
+    else:
+        theta = np.asarray(raw_min_weight, dtype=float).ravel()
+
+    # ── Identify objectives ────────────────────────────────────────────────────
+    return_obj: dict[str, Any] | None = None
+    risk_obj: dict[str, Any] | None = None
+    l2_gamma = 0.0
+    for o in objectives:
+        if not o.get("enabled", True):
+            continue
+        otype = o.get("type")
+        if otype in ("return", "return_objective"):
+            return_obj = o
+        elif otype in ("risk", "portfolio_risk_objective"):
+            risk_obj = o
+        elif otype == "quadratic_utility":
+            return_obj = {"type": "return", "name": "mean", "target": o.get("target")}
+            risk_obj = {
+                "type": "risk",
+                "name": "var",
+                "risk_aversion": float(o.get("risk_aversion", 1.0)),
+            }
+        elif otype == "L2_reg":
+            l2_gamma += float(o.get("gamma", o.get("arguments", {}).get("gamma", 1.0)))
+
     risk_name = (risk_obj.get("name", "StdDev") if risk_obj else "StdDev").upper()
 
-    # Fast-exit for unsupported cones — caller will fall back to heuristic
-    if risk_name not in _MILP_SUPPORTED_RISKS:
+    if risk_obj is not None and risk_name not in _MILP_SUPPORTED_RISKS:
         return {
             "status": "unsupported_risk",
             "weights": None,
@@ -562,110 +586,221 @@ def solve_milp_cardinality(
             "n_positions": None,
         }
 
-    # ── CVXPY variables ────────────────────────────────────────────────────────
+    # ── CVXPY variables & cardinality/buy-in linking ──────────────────────────
     w = cp.Variable(n, name="weights")
-    z = cp.Variable(n, boolean=True, name="selected")
-
-    # ── Constraints ───────────────────────────────────────────────────────────
     cvx_cons: list = []
 
     # 1. Weight sum
     if abs(min_sum - max_sum) < 1e-8:
         cvx_cons.append(cp.sum(w) == min_sum)
     else:
-        cvx_cons.append(cp.sum(w) >= min_sum)
-        cvx_cons.append(cp.sum(w) <= max_sum)
+        if np.isfinite(min_sum):
+            cvx_cons.append(cp.sum(w) >= min_sum)
+        if np.isfinite(max_sum):
+            cvx_cons.append(cp.sum(w) <= max_sum)
 
-    # 2. Big-M linking: w_i ∈ [lb_i * z_i, ub_i * z_i] (handles long-only & shorts)
-    cvx_cons.append(w <= cp.multiply(ub, z))
-    cvx_cons.append(w >= cp.multiply(lb, z))
+    # 2. Semi-continuous linking (fast single-binary long-only vs dual-binary long-short)
+    is_long_only = bool(np.all(lb >= -1e-12)) and max_pos_short is None
+    if is_long_only:
+        z = cp.Variable(n, boolean=True, name="selected")
+        eff_lb = np.maximum(np.maximum(lb, 0.0), theta)
+        cvx_cons.append(w >= cp.multiply(eff_lb, z))
+        cvx_cons.append(w <= cp.multiply(ub, z))
+        if eff_max_pos is not None:
+            cvx_cons.append(cp.sum(z) <= int(eff_max_pos))
+        if min_pos is not None:
+            cvx_cons.append(cp.sum(z) >= int(min_pos))
+        if max_pos_long is not None:
+            cvx_cons.append(cp.sum(z) <= int(max_pos_long))
+    else:
+        w_pos = cp.Variable(n, nonneg=True, name="w_pos")
+        w_neg = cp.Variable(n, nonneg=True, name="w_neg")
+        z_pos = cp.Variable(n, boolean=True, name="z_pos")
+        z_neg = cp.Variable(n, boolean=True, name="z_neg")
 
-    # 3. Cardinality (core constraint)
-    cvx_cons.append(cp.sum(z) <= max_pos)
+        u_pos = np.maximum(ub, 0.0)
+        u_neg = np.maximum(-lb, 0.0)
+        l_pos = np.maximum(np.maximum(lb, 0.0), theta)
+        l_neg = np.maximum(np.maximum(-ub, 0.0), theta)
 
-    # 4. Pass-through: custom linear constraints
+        cvx_cons.append(w == w_pos - w_neg)
+        cvx_cons.append(z_pos + z_neg <= 1)
+        cvx_cons.append(w_pos >= cp.multiply(l_pos, z_pos))
+        cvx_cons.append(w_pos <= cp.multiply(u_pos, z_pos))
+        cvx_cons.append(w_neg >= cp.multiply(l_neg, z_neg))
+        cvx_cons.append(w_neg <= cp.multiply(u_neg, z_neg))
+
+        for i in range(n):
+            if u_pos[i] <= 1e-12:
+                cvx_cons.append(z_pos[i] == 0)
+            if u_neg[i] <= 1e-12:
+                cvx_cons.append(z_neg[i] == 0)
+
+        if eff_max_pos is not None:
+            cvx_cons.append(cp.sum(z_pos + z_neg) <= int(eff_max_pos))
+        if min_pos is not None:
+            cvx_cons.append(cp.sum(z_pos + z_neg) >= int(min_pos))
+        if max_pos_long is not None:
+            cvx_cons.append(cp.sum(z_pos) <= int(max_pos_long))
+        if max_pos_short is not None:
+            cvx_cons.append(cp.sum(z_neg) <= int(max_pos_short))
+
+    # 3. Additional linear / group / leverage / factor / return constraints
+    if constraints.get("groups") is not None:
+        asset_names = list(constraints["min"].index)
+        group_min = constraints.get("group_min")
+        group_max = constraints.get("group_max")
+        for idx, grp in enumerate(constraints["groups"]):
+            indices = [asset_names.index(g) if isinstance(g, str) else int(g) for g in grp]
+            if group_min is not None:
+                cvx_cons.append(cp.sum(w[indices]) >= group_min[idx])
+            if group_max is not None:
+                cvx_cons.append(cp.sum(w[indices]) <= group_max[idx])
+
+    if constraints.get("leverage") is not None:
+        cvx_cons.append(cp.norm(w, 1) <= float(constraints["leverage"]))
+
+    if constraints.get("B") is not None:
+        cvx_cons.append(constraints["B"].T @ w >= constraints["lower"])
+        cvx_cons.append(constraints["B"].T @ w <= constraints["upper"])
+
+    ret_target_c = constraints.get("return_target", constraints.get("min_return"))
+    if ret_target_c is not None:
+        cvx_cons.append(mu @ w >= float(ret_target_c))
+
     if "linear_A" in constraints and "linear_b" in constraints:
         for A, b in zip(constraints["linear_A"], constraints["linear_b"]):
-            cvx_cons.append(np.asarray(A) @ w <= float(b))
+            cvx_cons.append(np.asarray(A) @ w <= np.asarray(b))
     if "linear_A_eq" in constraints and "linear_b_eq" in constraints:
         for A_eq, b_eq in zip(constraints["linear_A_eq"], constraints["linear_b_eq"]):
-            cvx_cons.append(np.asarray(A_eq) @ w == float(b_eq))
+            cvx_cons.append(np.asarray(A_eq) @ w == np.asarray(b_eq))
 
-    # ── Objective ─────────────────────────────────────────────────────────────
+    # ── Risk expression ────────────────────────────────────────────────────────
+    def _build_dd() -> cp.Expression:
+        assert R is not None
+        T = R.shape[0]
+        cum_ret = cp.cumsum(R @ w)
+        peak = cp.Variable(T, name="dd_peak")
+        cvx_cons.append(peak[0] >= 0)
+        cvx_cons.append(peak >= cum_ret)
+        if T > 1:
+            cvx_cons.append(peak[1:] >= peak[:-1])
+        return peak - cum_ret
+
     args = risk_obj.get("arguments", {}) if risk_obj else {}
+    risk_expr: cp.Expression | None = None
 
-    if risk_name in ("STDDEV", "VARIANCE", "MV"):
-        # Minimise portfolio variance (MIQP).  CVXPY + HiGHS handles this via
-        # branch-and-bound on the continuous relaxation.
-        objective = cp.Minimize(cp.quad_form(w, sigma))
-
-    elif risk_name in ("CVAR", "ES"):
-        if R is None:
-            return {
-                "status": "failed",
-                "weights": None,
-                "obj_value": None,
-                "n_positions": None,
-            }
-        alpha = float(args["alpha"]) if "alpha" in args else 1.0 - float(args.get("p", 0.95))
-        T = R.shape[0]
-        u = cp.Variable(T, nonneg=True, name="cvar_u")
-        xi = cp.Variable(name="cvar_xi")
-        cvx_cons += [u >= -R @ w - xi]
-        objective = cp.Minimize(xi + cp.sum(u) / (alpha * T))
-
-    elif risk_name == "MAD":
-        if R is None:
-            return {
-                "status": "failed",
-                "weights": None,
-                "obj_value": None,
-                "n_positions": None,
-            }
-        T = R.shape[0]
-        mu_r = R.mean(axis=0)          # shape (N,)
-        mu_port = mu_r @ w             # scalar CVXPY expression
-        R_w = R @ w                    # shape (T,) CVXPY expression
-        mad_u = cp.Variable(T, nonneg=True, name="mad_u")
-        cvx_cons += [mad_u >= R_w - mu_port, mad_u >= -(R_w - mu_port)]
-        objective = cp.Minimize(cp.sum(mad_u) / T)
-
-    elif risk_name in ("SEMIVARIANCE", "SEMISTDDEV"):
-        # Minimise downside semi-variance
-        target = float(args.get("target", float(mu.mean())))
-        if R is not None:
+    if risk_obj is not None:
+        if risk_name in ("STDDEV", "VARIANCE", "VAR", "MV"):
+            risk_expr = cp.quad_form(w, sigma)
+        elif risk_name in ("CVAR", "ES"):
+            if R is None:
+                return {"status": "failed", "weights": None, "obj_value": None, "n_positions": None}
+            alpha = float(args["alpha"]) if "alpha" in args else 1.0 - float(args.get("p", 0.95))
             T = R.shape[0]
-            d = cp.Variable(T, nonneg=True, name="semi_d")
-            cvx_cons += [d >= target - R @ w]
-            objective = cp.Minimize(cp.sum_squares(d) / T)
+            u = cp.Variable(T, nonneg=True, name="cvar_u")
+            xi = cp.Variable(name="cvar_xi")
+            cvx_cons.append(u >= -R @ w - xi)
+            risk_expr = xi + cp.sum(u) / (alpha * T)
+        elif risk_name == "MAD":
+            if R is None:
+                return {"status": "failed", "weights": None, "obj_value": None, "n_positions": None}
+            T = R.shape[0]
+            mu_r = R.mean(axis=0)
+            dev = R @ w - mu_r @ w
+            mad_u = cp.Variable(T, nonneg=True, name="mad_u")
+            cvx_cons += [mad_u >= dev, mad_u >= -dev]
+            risk_expr = cp.sum(mad_u) / T
+        elif risk_name in ("SEMIVARIANCE", "SEMISTDDEV", "SEMIDEVIATION"):
+            target = float(args.get("mar", args.get("rf", args.get("target", float(mu.mean())))))
+            if R is not None:
+                T = R.shape[0]
+                d = cp.Variable(T, nonneg=True, name="semi_d")
+                cvx_cons.append(d >= target - R @ w)
+                risk_expr = cp.sum_squares(d) / T
+            else:
+                risk_expr = cp.quad_form(w, sigma)
+        elif risk_name == "CDAR":
+            if R is None:
+                return {"status": "failed", "weights": None, "obj_value": None, "n_positions": None}
+            alpha = float(args["alpha"]) if "alpha" in args else 1.0 - float(args.get("p", 0.95))
+            T = R.shape[0]
+            d = _build_dd()
+            xi = cp.Variable(name="cdar_xi")
+            u = cp.Variable(T, nonneg=True, name="cdar_u")
+            cvx_cons.append(u >= d - xi)
+            risk_expr = xi + cp.sum(u) / (alpha * T)
+        elif risk_name in ("WR", "WORSTREALIZATION"):
+            if R is None:
+                return {"status": "failed", "weights": None, "obj_value": None, "n_positions": None}
+            t_wr = cp.Variable(name="wr_t")
+            cvx_cons.append(t_wr >= -R @ w)
+            risk_expr = t_wr
+        elif risk_name in ("MDD", "MAXDRAWDOWN"):
+            if R is None:
+                return {"status": "failed", "weights": None, "obj_value": None, "n_positions": None}
+            d = _build_dd()
+            s = cp.Variable(nonneg=True, name="mdd_s")
+            cvx_cons.append(s >= d)
+            risk_expr = s
+        elif risk_name in ("ADD", "AVERAGEDRAWDOWN"):
+            if R is None:
+                return {"status": "failed", "weights": None, "obj_value": None, "n_positions": None}
+            d = _build_dd()
+            risk_expr = cp.sum(d) / R.shape[0]
         else:
-            # Approximate with Sigma-based lower semi-variance (Hogan-Warren)
-            objective = cp.Minimize(cp.quad_form(w, sigma))
+            return {
+                "status": "unsupported_risk",
+                "weights": None,
+                "obj_value": None,
+                "n_positions": None,
+            }
 
+        risk_target = risk_obj.get("target")
+        if risk_target is not None:
+            cvx_cons.append(risk_expr <= float(risk_target))
+
+    # ── Combine return + risk + L2_reg ────────────────────────────────────────
+    obj_terms: list[cp.Expression] = []
+    if return_obj is not None and risk_expr is not None:
+        ret_target = return_obj.get("target")
+        if ret_target is not None:
+            cvx_cons.append(mu @ w >= float(ret_target))
+            obj_terms.append(risk_expr)
+        else:
+            risk_aversion = float(risk_obj.get("risk_aversion", 1.0)) if risk_obj else 1.0
+            obj_terms.append(risk_aversion * risk_expr - mu @ w)
+    elif risk_expr is not None:
+        obj_terms.append(risk_expr)
+    elif return_obj is not None:
+        ret_target = return_obj.get("target")
+        if ret_target is not None:
+            cvx_cons.append(mu @ w >= float(ret_target))
+        mult = float(return_obj.get("multiplier", -1.0))
+        obj_terms.append(-(mu @ w) if mult < 0 else (mu @ w))
     else:
-        # Unreachable given the guard above, but be explicit
-        return {
-            "status": "unsupported_risk",
-            "weights": None,
-            "obj_value": None,
-            "n_positions": None,
-        }
+        obj_terms.append(cp.quad_form(w, sigma))
+
+    if l2_gamma > 0.0:
+        obj_terms.append(l2_gamma * cp.sum_squares(w))
+
+    objective = cp.Minimize(sum(obj_terms))
 
     # ── Solve ─────────────────────────────────────────────────────────────────
     prob = cp.Problem(objective, cvx_cons)
 
-    # Solver preference: HiGHS first (open-source, always available),
-    # then commercial solvers if the user has them installed.
-    _SOLVERS = ["HIGHS", "GUROBI", "CPLEX", "MOSEK", "SCIP"]
+    _SOLVERS = ["HIGHS", "SCIP", "GUROBI", "CPLEX", "MOSEK"]
     for solver_name in _SOLVERS:
+        if solver_name not in cp.installed_solvers():
+            continue
         try:
             prob.solve(solver=solver_name, verbose=False)
-            if w.value is not None:
+            if w.value is not None and prob.status in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
                 break
         except (cp.error.SolverError, Exception):
             continue
 
-    if w.value is None or prob.status in ("infeasible", "unbounded"):
+    if w.value is None or prob.status in ("infeasible", "infeasible_inaccurate", "unbounded", "unbounded_inaccurate"):
         return {
             "status": prob.status or "failed",
             "weights": None,
@@ -674,18 +809,16 @@ def solve_milp_cardinality(
         }
 
     # ── Post-processing ───────────────────────────────────────────────────────
-    # Clip near-zero weights (MIQP/MILP solvers can leave small numerical residuals)
     w_out = w.value.copy()
     w_out[np.abs(w_out) < 1e-6] = 0.0
 
-    # Re-normalise if fully-invested (sum-to-one) to correct tiny rounding errors
     w_sum = float(np.sum(w_out))
-    if w_sum > 1e-10 and abs(min_sum - max_sum) < 1e-8:
+    if abs(w_sum) > 1e-10 and abs(min_sum - max_sum) < 1e-8 and abs(min_sum) > 1e-10:
         w_out = w_out / w_sum * min_sum
 
     return {
         "status": "optimal",
         "weights": w_out,
         "obj_value": float(prob.value) if prob.value is not None else None,
-        "n_positions": int(np.sum(w_out > 1e-6)),
+        "n_positions": int(np.sum(np.abs(w_out) > 1e-6)),
     }

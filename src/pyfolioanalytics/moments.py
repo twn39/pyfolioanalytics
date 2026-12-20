@@ -939,3 +939,49 @@ def set_portfolio_moments(
 
     return moments
 
+
+def fix_nonpositive_semidefinite(
+    matrix: pd.DataFrame | np.ndarray,
+    fix_method: str = "spectral",
+) -> pd.DataFrame | np.ndarray:
+    """Repair a symmetric matrix that is not positive semidefinite.
+
+    Parameters
+    ----------
+    matrix:
+        Square covariance or correlation matrix (``DataFrame`` or ``ndarray``).
+        Never mutated in place.
+    fix_method:
+        ``"spectral"`` (default) projects onto the nearest PSD matrix in
+        Frobenius norm by clamping negative eigenvalues to zero; ``"diag"``
+        shifts the diagonal by ``-1.1 * min_eig``.
+    """
+    is_df = isinstance(matrix, pd.DataFrame)
+    arr = matrix.to_numpy(dtype=float, copy=True) if is_df else np.asarray(matrix, dtype=float).copy()
+    if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:
+        raise ValueError(f"Expected a square 2D matrix, got shape {arr.shape}.")
+
+    sym = 0.5 * (arr + arr.T)
+    n = sym.shape[0]
+    try:
+        np.linalg.cholesky(sym + 1e-16 * np.eye(n))
+        fixed = sym
+    except np.linalg.LinAlgError:
+        eigvals, eigvecs = np.linalg.eigh(sym)
+        if fix_method == "spectral":
+            eigvals_clipped = np.maximum(eigvals, 0.0)
+            fixed = (eigvecs * eigvals_clipped) @ eigvecs.T
+            fixed = 0.5 * (fixed + fixed.T)
+        elif fix_method == "diag":
+            min_eig = float(np.min(eigvals))
+            fixed = sym - 1.1 * min_eig * np.eye(n)
+        else:
+            raise ValueError(
+                f"Unknown fix_method {fix_method!r}; expected 'spectral' or 'diag'."
+            )
+
+    if is_df:
+        assert isinstance(matrix, pd.DataFrame)
+        return pd.DataFrame(fixed, index=matrix.index, columns=matrix.columns)
+    return fixed
+

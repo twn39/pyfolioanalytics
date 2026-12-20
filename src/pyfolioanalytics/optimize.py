@@ -7,7 +7,12 @@ import numpy as np
 import pandas as pd
 
 from .convex_solvers import RISK_STRATEGIES, ConvexOptimizer
-from .ml import herc_optimization, hrp_optimization, nco_optimization
+from .ml import (
+    herc_optimization,
+    hrp_optimization,
+    nco_optimization,
+    sca_optimization,
+)
 from .moments import MomentConfig, set_portfolio_moments
 from .portfolio import Portfolio, SubPortfolioConfig
 from .random_portfolios import random_portfolios
@@ -17,10 +22,13 @@ from .risk import (
     MAD,
     UCI,
     CDaR,
+    CVaR,
     EDaR,
     EVaR,
     RLDaR,
     RLVaR,
+    SemiDeviation,
+    SemiVariance,
     VaR,
     average_drawdown,
     hhi,
@@ -30,6 +38,7 @@ from .risk import (
     owa_risk,
     risk_contribution,
     semi_MAD,
+    worst_realization,
 )
 from .solvers import (
     solve_cla,
@@ -51,6 +60,7 @@ _ML_SOLVERS: dict[str, Callable[..., pd.Series]] = {
     "HRP": hrp_optimization,
     "HERC": herc_optimization,
     "NCO": nco_optimization,
+    "SCA": sca_optimization,
 }
 
 _ROBUST_CONSTRAINT_KEYS: tuple[str, ...] = (
@@ -96,6 +106,8 @@ def calculate_objective_measures(
             measures[obj_name] = VaR(weights, mu, sigma, m3, m4, **obj_args)
         elif obj_name == "ES" and mu is not None and sigma is not None:
             measures[obj_name] = ES(weights, mu, sigma, m3, m4, **obj_args)
+        elif obj_name == "CVaR" and R is not None:
+            measures[obj_name] = CVaR(weights, R, **obj_args)
         elif obj_name == "EVaR" and R is not None:
             measures[obj_name] = EVaR(weights, R, **obj_args)
         elif obj_name == "EDaR" and R is not None:
@@ -112,16 +124,26 @@ def calculate_objective_measures(
             T = R.shape[0]
             w_owa = owa_l_moment_crm_weights(T, **obj_args)
             measures[obj_name] = owa_risk(weights, R, w_owa)
-        elif obj_name == "max_drawdown" and R is not None:
+        elif obj_name in ("max_drawdown", "MaxDrawdown", "MDD") and R is not None:
             measures[obj_name] = max_drawdown(weights, R)
-        elif obj_name == "average_drawdown" and R is not None:
+        elif obj_name in ("average_drawdown", "AverageDrawdown", "ADD") and R is not None:
             measures[obj_name] = average_drawdown(weights, R)
+        elif obj_name in ("worst_realization", "WorstRealization", "WR") and R is not None:
+            measures[obj_name] = worst_realization(weights, R)
         elif obj_name == "CDaR" and R is not None:
             measures[obj_name] = CDaR(weights, R, **obj_args)
         elif obj_name == "LPM" and R is not None:
             measures[obj_name] = LPM(weights, R, **obj_args)
+        elif obj_name in ("SemiStdDev", "SemiDeviation") and R is not None:
+            mar = float(obj_args.get("mar", obj_args.get("rf", 0.0)))
+            measures[obj_name] = SemiDeviation(weights, R, rf=mar)
+        elif obj_name == "SemiVariance" and R is not None:
+            mar = float(obj_args.get("mar", obj_args.get("rf", 0.0)))
+            measures[obj_name] = SemiVariance(weights, R, rf=mar)
         elif obj_name == "UCI" and R is not None:
             measures[obj_name] = UCI(weights, R, **obj_args)
+        elif obj_name in ("var", "Variance", "MV") and sigma is not None:
+            measures[obj_name] = float(np.dot(weights.T, np.dot(sigma, weights)))
         elif obj_name == "OWA" and R is not None:
             owa_weights = obj_args.get("owa_weights")
             if owa_weights is None:
@@ -330,12 +352,25 @@ def _solve_convex_or_cardinality(
     max_pos = constraints.get("max_pos")
     assets_keys = list(portfolio.assets.keys())
     R_values = R.values
+    has_cardinality = (
+        (max_pos is not None and max_pos < len(assets_keys))
+        or constraints.get("min_pos") is not None
+        or constraints.get("max_pos_long") is not None
+        or constraints.get("max_pos_short") is not None
+        or constraints.get("min_weight") is not None
+    )
 
-    if max_pos is not None and max_pos < len(assets_keys):
+    if has_cardinality:
         result = solve_milp_cardinality(
             moments, constraints, opt_objs, max_pos=max_pos, R=R_values
         )
         if result.get("weights") is not None:
+            return result
+        if (
+            result.get("status") != "unsupported_risk"
+            or max_pos is None
+            or max_pos >= len(assets_keys)
+        ):
             return result
 
         # Two-step heuristic fallback when MILP cannot handle the cone type
@@ -388,7 +423,23 @@ def _optimize_single_layer(
         constraints["weight_initial"] = np.asarray(w_init, dtype=float)
 
     if optimize_method in _ML_SOLVERS:
-        w_ml = _ML_SOLVERS[optimize_method](R, **kwargs)
+        ml_kwargs = dict(kwargs)
+        if (
+            optimize_method in ("HRP", "HERC", "SCA")
+            and "min_weights" not in ml_kwargs
+            and "max_weights" not in ml_kwargs
+        ):
+            has_explicit_box = any(
+                c.get("enabled", True) and c.get("type") == "box"
+                for c in portfolio.constraints
+            )
+            if has_explicit_box:
+                lb_s = constraints["min"]
+                ub_s = constraints["max"]
+                if bool((lb_s > 0.0).any() or (ub_s < 1.0).any()):
+                    ml_kwargs["min_weights"] = lb_s
+                    ml_kwargs["max_weights"] = ub_s
+        w_ml = _ML_SOLVERS[optimize_method](R, **ml_kwargs)
         return {
             "weights": w_ml,
             "objective_measures": calculate_objective_measures(
@@ -614,32 +665,67 @@ def optimize_portfolio_multi_layer(
 
 
 def create_efficient_frontier(
-    R: pd.DataFrame, portfolio: Portfolio, n_portfolios: int = 10, **kwargs
+    R: pd.DataFrame,
+    portfolio: Portfolio,
+    n_portfolios: int = 10,
+    risk_measure: str | None = None,
+    risk_arguments: dict[str, Any] | None = None,
+    **kwargs,
 ) -> pd.DataFrame:
-    port_min = (
-        portfolio.copy().clear_objectives().add_objective(type="risk", name="StdDev")
+    """Trace the Pareto-efficient frontier for any convex risk measure.
+
+    If ``risk_measure`` is ``None``, it is inferred from the first enabled
+    ``risk`` objective on ``portfolio`` (defaulting to ``"StdDev"``).
+    Value-semantic: never mutates *portfolio*.
+    """
+    inferred_args: dict[str, Any] = {}
+    if risk_measure is None:
+        risk_obj = next(
+            (
+                o
+                for o in portfolio.objectives
+                if o.get("enabled", True)
+                and o.get("type") in ("risk", "portfolio_risk_objective")
+            ),
+            None,
+        )
+        if risk_obj is not None:
+            risk_measure = str(risk_obj.get("name", "StdDev"))
+            inferred_args = dict(risk_obj.get("arguments", {}))
+        else:
+            risk_measure = "StdDev"
+    eff_args = dict(inferred_args if risk_arguments is None else risk_arguments)
+
+    base_port = portfolio.copy().clear_objectives()
+
+    port_min = base_port.copy().add_objective(
+        type="risk", name=risk_measure, arguments=dict(eff_args)
     )
     res_min = optimize_portfolio(R, port_min, **kwargs)
     if res_min["status"] not in ["optimal", "feasible", "optimal_inaccurate"]:
-        raise ValueError("Min risk portfolio failed")
+        raise ValueError(f"Min risk portfolio failed for risk_measure={risk_measure!r}")
 
-    port_max = portfolio.copy().clear_objectives().add_objective(type="return")
+    port_max = base_port.copy().add_objective(type="return", name="mean")
     res_max = optimize_portfolio(R, port_max, **kwargs)
     if res_max["status"] not in ["optimal", "feasible", "optimal_inaccurate"]:
         raise ValueError("Max return portfolio failed")
 
-    target_returns = np.linspace(
-        res_min["objective_measures"]["mean"],
-        res_max["objective_measures"]["mean"],
-        n_portfolios,
-    )
+    min_ret = float(res_min["objective_measures"]["mean"])
+    raw_max_ret = float(res_max["objective_measures"]["mean"])
+    span = max(raw_max_ret - min_ret, 0.0)
+    # Trim the upper endpoint by a small relative tolerance (above interior-point
+    # feasibility tolerances ~1e-8) so LP/QP/conic frontiers stay strictly feasible
+    # and select the Pareto-efficient (min-risk) max-return vertex cleanly.
+    eps = 1e-4 * span if span > 1e-12 else 0.0
+    upper_ret = max(min_ret, raw_max_ret - eps)
+
+    target_returns = np.linspace(min_ret, upper_ret, n_portfolios)
     frontier_data = []
     for ret in target_returns:
         port_tmp = (
-            portfolio.copy()
-            .clear_objectives()
-            .add_objective(type="risk", name="StdDev")
-            .add_objective(type="return", name="mean", target=ret)
+            base_port.copy()
+            .add_objective(type="risk", name=risk_measure, arguments=dict(eff_args))
+            .add_objective(type="return", name="mean", target=float(ret))
         )
         res = optimize_portfolio(R, port_tmp, **kwargs)
         if res["status"] in ["optimal", "feasible", "optimal_inaccurate"]:

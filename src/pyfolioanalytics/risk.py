@@ -119,7 +119,12 @@ def max_drawdown(weights: np.ndarray, R: np.ndarray) -> float:
 def average_drawdown(weights: np.ndarray, R: np.ndarray) -> float:
     p_returns = R @ weights
     drawdowns = calculate_drawdowns(p_returns)
-    return -np.mean(drawdowns)
+    return float(-np.mean(drawdowns))
+
+
+def worst_realization(weights: np.ndarray, R: np.ndarray) -> float:
+    """Worst historical single-period portfolio loss: max_t(-r_t' w)."""
+    return float(np.max(-(R @ weights)))
 
 
 def risk_contribution(weights: np.ndarray, sigma: np.ndarray) -> np.ndarray:

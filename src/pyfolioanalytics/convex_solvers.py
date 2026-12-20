@@ -157,7 +157,9 @@ class ConvexOptimizer:
                 k_mu = c.get("k_mu", 1.0)
                 self.ret_uncertainty = k_mu * cp.norm(G_mu @ w)
 
-        min_return = c.get("min_return")
+        min_return = c.get("return_target")
+        if min_return is None:
+            min_return = c.get("min_return")
         if min_return is not None:
             self.add_constraint(w @ self.mu_robust - self.ret_uncertainty >= min_return * kappa)
 
@@ -194,16 +196,26 @@ class ConvexOptimizer:
                 import warnings
                 warnings.warn(f"User-specified solver {solver} failed ({str(e)}), attempting fallback solvers.")
 
-        # 2. Cascade through fallback solvers
+        # 2. Cascade through fallback solvers (prefer exact OPTIMAL over OPTIMAL_INACCURATE)
+        import warnings
+
+        inaccurate_solver = None
         for fb_solver in fallback_solvers:
             if fb_solver in cp.installed_solvers():
                 try:
-                    # SCS requires slightly different kwargs for tolerance sometimes, but standard cvxpy kwargs should pass
-                    prob.solve(solver=fb_solver, **solver_kwargs)
-                    if prob.status in [cp.OPTIMAL, cp.OPTIMAL_INACCURATE]:
+                    with warnings.catch_warnings():
+                        warnings.filterwarnings("ignore", message="Solution may be inaccurate")
+                        prob.solve(solver=fb_solver, **solver_kwargs)
+                    if prob.status == cp.OPTIMAL:
                         return
+                    if prob.status == cp.OPTIMAL_INACCURATE and inaccurate_solver is None:
+                        inaccurate_solver = fb_solver
                 except Exception:
                     continue
+
+        if inaccurate_solver is not None:
+            prob.solve(solver=inaccurate_solver, **solver_kwargs)
+            return
 
         # 3. Ultimate fallback to default CVXPY solve
         try:
@@ -212,19 +224,32 @@ class ConvexOptimizer:
             pass
 
     def solve(self) -> dict[str, Any]:
-        return_obj = None
-        risk_obj = None
-        risk_budget_obj = None
+        return_obj: dict[str, Any] | None = None
+        risk_obj: dict[str, Any] | None = None
+        risk_budget_obj: dict[str, Any] | None = None
+        l2_gamma = 0.0
 
         for obj in self.objectives:
             if not obj.get("enabled", True):
                 continue
-            if obj["type"] in ["return", "return_objective"]:
+            obj_type = obj["type"]
+            if obj_type in ["return", "return_objective"]:
                 return_obj = obj
-            elif obj["type"] in ["risk", "portfolio_risk_objective"]:
+            elif obj_type in ["risk", "portfolio_risk_objective"]:
                 risk_obj = obj
-            elif obj["type"] == "risk_budget":
+            elif obj_type == "risk_budget":
                 risk_budget_obj = obj
+            elif obj_type == "quadratic_utility":
+                return_obj = {"type": "return", "name": "mean", "target": obj.get("target")}
+                risk_obj = {
+                    "type": "risk",
+                    "name": "var",
+                    "risk_aversion": float(obj.get("risk_aversion", 1.0)),
+                }
+            elif obj_type == "L2_reg":
+                l2_gamma += float(
+                    obj.get("gamma", obj.get("arguments", {}).get("gamma", 1.0))
+                )
 
         if risk_budget_obj:
             return self._solve_risk_parity(return_obj, risk_budget_obj)
@@ -241,9 +266,16 @@ class ConvexOptimizer:
                 )
 
         if is_ratio_opt:
+            if abs(l2_gamma) > 0.0:
+                raise ValueError(
+                    "L2_reg objective is not positively homogeneous and cannot be "
+                    "combined with max_ratio optimization."
+                )
             return self._solve_ratio(return_obj, risk_obj)
 
         self._build_base_constraints()
+        if l2_gamma > 0.0:
+            self.objective_terms.append(l2_gamma * cp.sum_squares(self.w))
 
         # Process Risk Objective Term
         risk_term = 0.0
@@ -419,10 +451,34 @@ class ConvexOptimizer:
 
         if prob.status in ["optimal", "optimal_inaccurate"] and kappa.value is not None and kappa.value > 1e-8:
             real_weights = self.w.value / kappa.value
+        elif prob.status in ["unbounded", "unbounded_inaccurate"]:
+            return {
+                "status": prob.status,
+                "weights": None,
+                "obj_value": prob.value,
+                "message": "Ratio optimization is unbounded (risk measure may be non-positive).",
+            }
         else:
-            real_weights = self.w.value if self.w.value is not None else np.zeros(self.n)
+            real_weights = None
 
         return {"status": prob.status, "weights": real_weights, "obj_value": prob.value}
+
+
+def _build_drawdown_vars(
+    optimizer: ConvexOptimizer, scale: float = 1.0
+) -> cp.Expression:
+    """Vectorized uncompounded drawdown series d_t = peak_t - cum_ret_t >= 0."""
+    if optimizer.R is None:
+        raise ValueError("Drawdown risk measures require historical returns R.")
+    T = optimizer.T
+    returns = optimizer.R * scale if scale != 1.0 else optimizer.R
+    cum_ret = cp.cumsum(returns @ optimizer.w)
+    peak = cp.Variable(T)
+    optimizer.add_constraint(peak[0] >= 0)
+    optimizer.add_constraint(peak >= cum_ret)
+    if T > 1:
+        optimizer.add_constraint(peak[1:] >= peak[:-1])
+    return peak - cum_ret
 
 
 class RiskModelStrategy(ABC):
@@ -500,17 +556,7 @@ class EDaRStrategy(RiskModelStrategy):
         p = arguments.get("p", 0.95)
         alpha = 1.0 - p
 
-        u = cp.Variable(T + 1)
-        cum_ret = cp.Variable(T + 1)
-        d = cp.Variable(T)
-
-        optimizer.add_constraint(cum_ret[0] == 0)
-        optimizer.add_constraint(u[0] == 0)
-        for i in range(T):
-            optimizer.add_constraint(cum_ret[i + 1] == cum_ret[i] + optimizer.R[i] @ optimizer.w)
-            optimizer.add_constraint(u[i + 1] >= cum_ret[i + 1])
-            optimizer.add_constraint(u[i + 1] >= u[i])
-            optimizer.add_constraint(d[i] == u[i + 1] - cum_ret[i + 1])
+        d = _build_drawdown_vars(optimizer)
 
         t = cp.Variable()
         z = cp.Variable(nonneg=True)
@@ -644,19 +690,7 @@ class RLDaRStrategy(RiskModelStrategy):
         alpha = 1.0 - alpha_p
 
         scale = 100.0
-        u = cp.Variable(T + 1)
-        cum_ret = cp.Variable(T + 1)
-        d = cp.Variable(T)
-
-        optimizer.add_constraint(cum_ret[0] == 0)
-        optimizer.add_constraint(u[0] == 0)
-        for i in range(T):
-            optimizer.add_constraint(
-                cum_ret[i + 1] == cum_ret[i] + (optimizer.R[i] * scale) @ optimizer.w
-            )
-            optimizer.add_constraint(u[i + 1] >= cum_ret[i + 1])
-            optimizer.add_constraint(u[i + 1] >= u[i])
-            optimizer.add_constraint(d[i] == u[i + 1] - cum_ret[i + 1])
+        d = _build_drawdown_vars(optimizer, scale=scale)
 
         t_rlvar = cp.Variable()
         z_rlvar = cp.Variable(nonneg=True)
@@ -690,25 +724,14 @@ class CDaRStrategy(RiskModelStrategy):
         p = arguments.get("p", 0.95)
         alpha = 1.0 - p
 
-        cum_ret = cp.Variable(T + 1)
-        peak = cp.Variable(T + 1)
-        d = cp.Variable(T)
-
-        optimizer.add_constraint(cum_ret[0] == 0)
-        optimizer.add_constraint(peak[0] == 0)
-        for i in range(T):
-            optimizer.add_constraint(cum_ret[i + 1] == cum_ret[i] + optimizer.R[i] @ optimizer.w)
-            optimizer.add_constraint(peak[i + 1] >= cum_ret[i + 1])
-            optimizer.add_constraint(peak[i + 1] >= peak[i])
-            optimizer.add_constraint(d[i] == peak[i + 1] - cum_ret[i + 1])
+        d = _build_drawdown_vars(optimizer)
 
         t = cp.Variable()
-        u = cp.Variable(T)
-        for i in range(T):
-            optimizer.add_constraint(u[i] >= d[i] - t)
-        optimizer.add_constraint(u >= 0)
+        u = cp.Variable(T, nonneg=True)
+        optimizer.add_constraint(u >= d - t)
 
         return t + cp.sum(u) / (T * alpha)
+
 
 class CVaRStrategy(RiskModelStrategy):
     def build(self, optimizer: ConvexOptimizer, arguments: dict[str, Any]) -> cp.Expression:
@@ -719,34 +742,40 @@ class CVaRStrategy(RiskModelStrategy):
         alpha = 1.0 - p
 
         t = cp.Variable()
-        u = cp.Variable(T)
-
-        for i in range(T):
-            optimizer.add_constraint(u[i] >= -optimizer.R[i] @ optimizer.w - t)
-
-        optimizer.add_constraint(u >= 0)
+        u = cp.Variable(T, nonneg=True)
+        optimizer.add_constraint(u >= -optimizer.R @ optimizer.w - t)
         return t + cp.sum(u) / (T * alpha)
+
+
+class WorstRealizationStrategy(RiskModelStrategy):
+    def build(self, optimizer: ConvexOptimizer, arguments: dict[str, Any]) -> cp.Expression:
+        if optimizer.R is None:
+            raise ValueError("WorstRealization requires historical returns R.")
+        t = cp.Variable()
+        optimizer.add_constraint(t >= -optimizer.R @ optimizer.w)
+        return t
+
+
+class MaxDrawdownStrategy(RiskModelStrategy):
+    def build(self, optimizer: ConvexOptimizer, arguments: dict[str, Any]) -> cp.Expression:
+        d = _build_drawdown_vars(optimizer)
+        s = cp.Variable(nonneg=True)
+        optimizer.add_constraint(s >= d)
+        return s
+
+
+class AverageDrawdownStrategy(RiskModelStrategy):
+    def build(self, optimizer: ConvexOptimizer, arguments: dict[str, Any]) -> cp.Expression:
+        d = _build_drawdown_vars(optimizer)
+        return cp.sum(d) / optimizer.T
 
 
 class UlcerIndexStrategy(RiskModelStrategy):
     def build(self, optimizer: ConvexOptimizer, arguments: dict[str, Any]) -> cp.Expression:
         if optimizer.R is None:
             raise ValueError("Ulcer Index (UCI) requires historical returns R.")
-        T = optimizer.T
-
-        u = cp.Variable(T + 1)
-        cum_ret = cp.Variable(T + 1)
-        d = cp.Variable(T)
-
-        optimizer.add_constraint(cum_ret[0] == 0)
-        optimizer.add_constraint(u[0] == 0)
-        for i in range(T):
-            optimizer.add_constraint(cum_ret[i + 1] == cum_ret[i] + optimizer.R[i] @ optimizer.w)
-            optimizer.add_constraint(u[i + 1] >= cum_ret[i + 1])
-            optimizer.add_constraint(u[i + 1] >= u[i])
-            optimizer.add_constraint(d[i] == u[i + 1] - cum_ret[i + 1])
-
-        return cp.norm(d, 2) / np.sqrt(T)
+        d = _build_drawdown_vars(optimizer)
+        return cp.norm(d, 2) / np.sqrt(optimizer.T)
 
 class LPMStrategy(RiskModelStrategy):
     def build(self, optimizer: ConvexOptimizer, arguments: dict[str, Any]) -> cp.Expression:
@@ -796,6 +825,8 @@ class SemiStdDevStrategy(RiskModelStrategy):
         # sqrt(||d||_2^2 / T) = ||d||_2 / sqrt(T)
         return cp.norm(d, 2) / np.sqrt(T)
 
+RISK_STRATEGIES["Variance"] = MeanVarianceStrategy
+RISK_STRATEGIES["MV"] = MeanVarianceStrategy
 RISK_STRATEGIES["LPM"] = LPMStrategy
 RISK_STRATEGIES["UCI"] = UlcerIndexStrategy
 RISK_STRATEGIES["RLVaR"] = RLVaRStrategy
@@ -803,6 +834,12 @@ RISK_STRATEGIES["RLDaR"] = RLDaRStrategy
 RISK_STRATEGIES["CVaR"] = CVaRStrategy
 RISK_STRATEGIES["ES"] = CVaRStrategy
 RISK_STRATEGIES["CDaR"] = CDaRStrategy
+RISK_STRATEGIES["WR"] = WorstRealizationStrategy
+RISK_STRATEGIES["WorstRealization"] = WorstRealizationStrategy
+RISK_STRATEGIES["MDD"] = MaxDrawdownStrategy
+RISK_STRATEGIES["MaxDrawdown"] = MaxDrawdownStrategy
+RISK_STRATEGIES["ADD"] = AverageDrawdownStrategy
+RISK_STRATEGIES["AverageDrawdown"] = AverageDrawdownStrategy
 # SemiDeviation family: named aliases for LPM(p=2) with consistent ÷T denominator
 RISK_STRATEGIES["SemiStdDev"] = SemiStdDevStrategy
 RISK_STRATEGIES["SemiDeviation"] = SemiStdDevStrategy   # long-form alias

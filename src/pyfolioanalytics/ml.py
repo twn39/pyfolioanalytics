@@ -15,7 +15,19 @@ from scipy.spatial.distance import squareform
 
 from .codependence import get_codependence_matrix, get_distance_matrix
 from .dbht import DBHTs
-from .risk import MAD, UCI, CDaR, CVaR, EDaR, EVaR, semi_MAD
+from .moments import fix_nonpositive_semidefinite
+from .risk import (
+    MAD,
+    UCI,
+    CDaR,
+    CVaR,
+    EDaR,
+    EVaR,
+    average_drawdown,
+    max_drawdown,
+    semi_MAD,
+    worst_realization,
+)
 
 _SIGNED_CODEP = frozenset({"pearson", "spearman", "kendall", "gerber"})
 
@@ -62,7 +74,81 @@ def _eval_risk(
         return max(float(EDaR(w, R_vals, p=p)), 1e-12)
     if key == "UCI":
         return max(float(UCI(w, R_vals)), 1e-12)
+    if key in ("WR", "WORSTREALIZATION"):
+        return max(float(worst_realization(w, R_vals)), 1e-12)
+    if key in ("MDD", "MAXDRAWDOWN"):
+        return max(float(max_drawdown(w, R_vals)), 1e-12)
+    if key in ("ADD", "AVERAGEDRAWDOWN"):
+        return max(float(average_drawdown(w, R_vals)), 1e-12)
     raise ValueError(f"Unsupported hierarchical risk measure: {rm}")
+
+
+def _resolve_weight_bounds(
+    asset_names: list[str],
+    min_weights: float | np.ndarray | pd.Series | dict[str, float] | None,
+    max_weights: float | np.ndarray | pd.Series | dict[str, float] | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Resolve optional hierarchical box bounds into validated long-only arrays."""
+    if min_weights is None and max_weights is None:
+        return None
+    n = len(asset_names)
+
+    def _to_vec(
+        val: float | np.ndarray | pd.Series | dict[str, float] | None, default: float
+    ) -> np.ndarray:
+        if val is None:
+            return np.full(n, default, dtype=float)
+        if isinstance(val, (int, float)):
+            return np.full(n, float(val), dtype=float)
+        if isinstance(val, pd.Series):
+            return val.reindex(asset_names, fill_value=default).to_numpy(dtype=float)
+        if isinstance(val, dict):
+            return np.array([float(val.get(a, default)) for a in asset_names], dtype=float)
+        arr = np.asarray(val, dtype=float).ravel()
+        if arr.shape != (n,):
+            raise ValueError(f"Weight bound array must have length {n}, got {arr.shape}.")
+        return arr
+
+    lb = np.maximum(0.0, _to_vec(min_weights, 0.0))
+    ub = np.minimum(1.0, _to_vec(max_weights, 1.0))
+
+    if np.any(lb > ub + 1e-12):
+        raise ValueError("All max_weights must be >= min_weights.")
+    if float(np.sum(lb)) > 1.0 + 1e-9:
+        raise ValueError("Sum of min_weights must be <= 1.")
+    if float(np.sum(ub)) < 1.0 - 1e-9:
+        raise ValueError("Sum of max_weights must be >= 1.")
+    return lb, ub
+
+
+def _apply_weight_bounds(
+    weights: np.ndarray, lb: np.ndarray, ub: np.ndarray, max_iter: int = 100
+) -> np.ndarray:
+    """Iterative proportional clipping matching Riskfolio-Lib HCPortfolio Step-4."""
+    w = np.asarray(weights, dtype=float).copy()
+    for _ in range(max_iter):
+        if (
+            np.all(w >= lb - 1e-12)
+            and np.all(w <= ub + 1e-12)
+            and abs(float(np.sum(w)) - 1.0) <= 1e-12
+        ):
+            break
+        w_orig = w.copy()
+        w = np.clip(w, lb, ub)
+        delta = float(np.sum(w_orig) - np.sum(w))
+        if abs(delta) <= 1e-15:
+            break
+        free = (w < ub - 1e-12) & (w > lb + 1e-12)
+        if not np.any(free):
+            free = (w < ub - 1e-12) if delta > 0 else (w > lb + 1e-12)
+        if not np.any(free):
+            break
+        free_sum = float(np.sum(w[free]))
+        if free_sum > 1e-15:
+            w[free] += delta * (w[free] / free_sum)
+        else:
+            w[free] += delta / int(np.sum(free))
+    return np.clip(w, lb, ub)
 
 
 def _naive_risk_weights(
@@ -236,9 +322,15 @@ def get_recursive_bisection(
     return w
 
 
-def hrp_optimization(R: pd.DataFrame, **kwargs) -> pd.Series:
+def hrp_optimization(
+    R: pd.DataFrame,
+    min_weights: float | np.ndarray | pd.Series | dict[str, float] | None = None,
+    max_weights: float | np.ndarray | pd.Series | dict[str, float] | None = None,
+    **kwargs,
+) -> pd.Series:
     """Hierarchical Risk Parity (López de Prado, 2016)."""
     asset_names = R.columns.tolist()
+    bounds = _resolve_weight_bounds(asset_names, min_weights, max_weights)
     cov = R.cov().values
     rm = kwargs.get("rm", "MV")
     p = float(kwargs.get("p", 0.95))
@@ -250,10 +342,18 @@ def hrp_optimization(R: pd.DataFrame, **kwargs) -> pd.Series:
     weights = get_recursive_bisection(
         cov, sort_indices, method="HRP", R_vals=R.values, rm=rm, p=p
     )
-    return pd.Series([weights.loc[i] for i in range(len(asset_names))], index=asset_names)
+    w_arr = np.array([weights.loc[i] for i in range(len(asset_names))], dtype=float)
+    if bounds is not None:
+        w_arr = _apply_weight_bounds(w_arr, bounds[0], bounds[1])
+    return pd.Series(w_arr, index=asset_names)
 
 
-def herc_optimization(R: pd.DataFrame, **kwargs) -> pd.Series:
+def herc_optimization(
+    R: pd.DataFrame,
+    min_weights: float | np.ndarray | pd.Series | dict[str, float] | None = None,
+    max_weights: float | np.ndarray | pd.Series | dict[str, float] | None = None,
+    **kwargs,
+) -> pd.Series:
     """Hierarchical Equal Risk Contribution (Raffinot, 2018; Riskfolio-Lib parity).
 
     Selects optimal cluster count *k* via the Two-Difference Gap Statistic
@@ -262,6 +362,7 @@ def herc_optimization(R: pd.DataFrame, **kwargs) -> pd.Series:
     and applies inverse-risk weights inside each cluster.
     """
     asset_names = R.columns.tolist()
+    bounds = _resolve_weight_bounds(asset_names, min_weights, max_weights)
     n = len(asset_names)
     cov = R.cov().values
     R_vals = R.values
@@ -340,7 +441,209 @@ def herc_optimization(R: pd.DataFrame, **kwargs) -> pd.Series:
     total = float(np.sum(weights))
     if total > 0:
         weights /= total
+    if bounds is not None:
+        weights = _apply_weight_bounds(weights, bounds[0], bounds[1])
     return pd.Series(weights, index=asset_names)
+
+
+def _symmetric_step_up_matrix(n1: int, n2: int) -> np.ndarray:
+    """Symmetric step-up matrix M_{n1, n2} with unit row sums for |n1 - n2| <= 1."""
+    if abs(n1 - n2) > 1:
+        raise ValueError(f"Bisection halves must satisfy |n1 - n2| <= 1, got ({n1}, {n2}).")
+    if n1 == n2:
+        return np.eye(n1, dtype=float)
+    if n1 < n2:
+        return _symmetric_step_up_matrix(n2, n1).T * (n1 / n2)
+
+    m = np.zeros((n1, n2), dtype=float)
+    row = np.full(n2, 1.0 / n2, dtype=float)
+    eye = np.eye(n2, dtype=float)
+    for i in range(n1):
+        m[:i, :] += eye[:i, :] / n1
+        m[i, :] += row / n1
+        m[i + 1 :, :] += eye[i:, :] / n1
+    return m
+
+
+def _schur_augment(
+    A: np.ndarray, B: np.ndarray, C: np.ndarray, gamma: float
+) -> np.ndarray:
+    """Cotton (2024) pseudo-Schur covariance block augmentation."""
+    if gamma == 0.0 or A.shape[0] <= 1 or C.shape[0] <= 1:
+        return A.copy()
+    a_aug = A - gamma * (B @ np.linalg.solve(C, B.T))
+    m_mat = _symmetric_step_up_matrix(A.shape[0], C.shape[0])
+    r_mat = np.eye(A.shape[0], dtype=float) - gamma * (B @ np.linalg.solve(C.T, m_mat.T))
+    sigma_hat = np.linalg.solve(r_mat, a_aug)
+    return 0.5 * (sigma_hat + sigma_hat.T)
+
+
+def _is_posdef(mat: np.ndarray) -> bool:
+    try:
+        np.linalg.cholesky(mat)
+        return True
+    except np.linalg.LinAlgError:
+        return False
+
+
+def _sca_weights_fixed_gamma(
+    cov: np.ndarray,
+    sort_indices: list[int],
+    gamma: float,
+    repair_psd: bool = True,
+) -> np.ndarray | None:
+    """Run Schur Complementary Allocation recursion at a fixed ``gamma``."""
+    sigma = np.asarray(cov, dtype=float).copy()
+    n = sigma.shape[0]
+    w = np.ones(n, dtype=float)
+    items: list[list[int]] = [list(sort_indices)]
+
+    while items:
+        next_items: list[list[int]] = []
+        for group in items:
+            if len(group) > 1:
+                mid = len(group) // 2
+                next_items.append(group[:mid])
+                next_items.append(group[mid:])
+        items = next_items
+        if not items:
+            break
+
+        for idx in range(0, len(items), 2):
+            lc = items[idx]
+            rc = items[idx + 1]
+            A = sigma[np.ix_(lc, lc)].copy()
+            C = sigma[np.ix_(rc, rc)].copy()
+            if len(lc) <= 1 or gamma == 0.0:
+                A_aug = A
+                C_aug = C
+            else:
+                B = sigma[np.ix_(lc, rc)].copy()
+                try:
+                    A_aug = _schur_augment(A, B, C, gamma)
+                    C_aug = _schur_augment(C, B.T, A, gamma)
+                except np.linalg.LinAlgError:
+                    return None
+
+            if not _is_posdef(A_aug) or not _is_posdef(C_aug):
+                if not repair_psd:
+                    return None
+                A_aug = np.asarray(fix_nonpositive_semidefinite(A_aug), dtype=float)
+                C_aug = np.asarray(fix_nonpositive_semidefinite(C_aug), dtype=float)
+                if not _is_posdef(A_aug):
+                    A_aug = A_aug + 1e-12 * np.eye(A_aug.shape[0])
+                if not _is_posdef(C_aug):
+                    C_aug = C_aug + 1e-12 * np.eye(C_aug.shape[0])
+
+            sigma[np.ix_(lc, lc)] = A_aug
+            sigma[np.ix_(rc, rc)] = C_aug
+
+            wl = get_ivp(A_aug)
+            wr = get_ivp(C_aug)
+            v_left = max(float(wl @ A_aug @ wl), 1e-16)
+            v_right = max(float(wr @ C_aug @ wr), 1e-16)
+            alpha = 1.0 - v_left / (v_left + v_right)
+
+            w[lc] *= alpha
+            w[rc] *= 1.0 - alpha
+
+    total = float(np.sum(w))
+    return w / total if total > 0 else w
+
+
+def sca_optimization(
+    R: pd.DataFrame,
+    gamma: float = 0.5,
+    keep_monotonic: bool = True,
+    min_weights: float | np.ndarray | pd.Series | dict[str, float] | None = None,
+    max_weights: float | np.ndarray | pd.Series | dict[str, float] | None = None,
+    **kwargs,
+) -> pd.Series:
+    """Schur Complementary Allocation (Cotton, 2024; PortfolioOptimisers.jl parity).
+
+    Interpolates from HRP (``gamma = 0``) toward lower-variance allocations as
+    ``gamma`` increases toward ``1``. When ``keep_monotonic=True`` (default),
+    caps ``gamma`` at the first variance turning point so that
+    ``var(SCA) <= var(HRP)`` even on ill-conditioned sample covariances.
+    """
+    if not 0.0 <= float(gamma) <= 1.0:
+        raise ValueError(f"gamma must be in [0, 1], got {gamma}.")
+    gamma = float(gamma)
+
+    asset_names = R.columns.tolist()
+    bounds = _resolve_weight_bounds(asset_names, min_weights, max_weights)
+    cov = np.asarray(kwargs.get("cov", R.cov().values), dtype=float)
+
+    if "sort_indices" in kwargs and kwargs["sort_indices"] is not None:
+        sort_indices = [int(i) for i in kwargs["sort_indices"]]
+    else:
+        _, Z, _ = _compute_clustering(
+            R, default_linkage="ward", default_leaf_order=True, **kwargs
+        )
+        sort_indices = leaves_list(Z).tolist()
+
+    def _eval_gamma(g: float, repair: bool) -> tuple[np.ndarray | None, float]:
+        w_try = _sca_weights_fixed_gamma(cov, sort_indices, g, repair_psd=repair)
+        if w_try is None:
+            return None, float("inf")
+        return w_try, float(w_try @ cov @ w_try)
+
+    if gamma == 0.0 or not keep_monotonic:
+        w_arr = _sca_weights_fixed_gamma(cov, sort_indices, gamma, repair_psd=True)
+        if w_arr is None:
+            w_arr = _sca_weights_fixed_gamma(cov, sort_indices, 0.0, repair_psd=True)
+            assert w_arr is not None
+    else:
+        tol = float(kwargs.get("tol", 1e-4))
+        n_grid = int(kwargs.get("n_grid", 10))
+        grid = np.linspace(0.0, gamma, max(2, n_grid))
+
+        def _bisect_turning_point(low: float, high: float) -> np.ndarray:
+            best_w, _ = _eval_gamma(low, repair=False)
+            if best_w is None:
+                best_w, _ = _eval_gamma(0.0, repair=True)
+                assert best_w is not None
+            max_steps = max(1, int(np.ceil(np.log2(max(high - low, tol) / tol) * 2 + 1)))
+            for _ in range(max_steps):
+                if high - low <= tol:
+                    break
+                mid = 0.5 * (low + high)
+                w_m, v_m = _eval_gamma(mid, repair=False)
+                probe = max(0.0, mid - tol)
+                _, v_p = _eval_gamma(probe, repair=False)
+                if w_m is not None and v_m <= v_p:
+                    low = mid
+                    best_w = w_m
+                else:
+                    high = mid
+            return best_w
+
+        w_prev, v_prev = _eval_gamma(float(grid[0]), repair=False)
+        if w_prev is None:
+            w_prev, v_prev = _eval_gamma(0.0, repair=True)
+            assert w_prev is not None
+        w_arr = w_prev
+        turned = False
+        for i in range(1, len(grid)):
+            w_cur, v_cur = _eval_gamma(float(grid[i]), repair=False)
+            if w_cur is None or v_cur >= v_prev:
+                bracket_low = float(grid[max(0, i - 2)])
+                bracket_high = float(grid[i])
+                w_arr = _bisect_turning_point(bracket_low, bracket_high)
+                turned = True
+                break
+            w_prev, v_prev = w_cur, v_cur
+            w_arr = w_cur
+
+        if not turned:
+            probe = max(0.0, gamma - tol)
+            _, v_probe = _eval_gamma(probe, repair=False)
+            if v_prev > v_probe:
+                w_arr = _bisect_turning_point(float(grid[-2]), gamma)
+
+    if bounds is not None:
+        w_arr = _apply_weight_bounds(w_arr, bounds[0], bounds[1])
+    return pd.Series(w_arr, index=asset_names)
 
 
 def nco_optimization(R: pd.DataFrame, **kwargs) -> pd.Series:

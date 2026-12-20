@@ -92,7 +92,40 @@ class Portfolio:
                     ptc = np.full(nassets, float(ptc))
                 constraint.update({"ptc": ptc})
         elif type == "position_limit":
-            constraint.update({"max_pos": kwargs.get("max_pos")})
+            max_pos = kwargs.get("max_pos")
+            min_pos = kwargs.get("min_pos")
+            max_pos_long = kwargs.get("max_pos_long")
+            max_pos_short = kwargs.get("max_pos_short")
+            min_weight = kwargs.get("min_weight")
+            if min_pos is not None and max_pos is not None and min_pos > max_pos:
+                raise ValueError(
+                    f"position_limit: min_pos ({min_pos}) must be <= max_pos ({max_pos})."
+                )
+            if min_weight is not None:
+                if isinstance(min_weight, (int, float)):
+                    mw = np.full(nassets, float(min_weight))
+                else:
+                    mw = np.asarray(min_weight, dtype=float)
+                if mw.shape != (nassets,):
+                    raise ValueError(
+                        f"min_weight must be a scalar or have length {nassets}."
+                    )
+                if np.any(mw < 0):
+                    raise ValueError("min_weight must be non-negative.")
+                min_weight = pd.Series(mw, index=asset_names)
+            pos_fields = {
+                "max_pos": max_pos,
+                "min_pos": min_pos,
+                "max_pos_long": max_pos_long,
+                "max_pos_short": max_pos_short,
+                "min_weight": min_weight,
+            }
+            constraint.update({k: v for k, v in pos_fields.items() if v is not None})
+        elif type == "return":
+            ret_target = kwargs.get("return_target", kwargs.get("target"))
+            if ret_target is None:
+                raise ValueError("return constraint requires 'return_target'.")
+            constraint.update({"return_target": float(ret_target)})
         elif type == "tracking_error":
             if "benchmark" not in kwargs:
                 raise ValueError("tracking_error constraint requires a 'benchmark' argument.")
@@ -213,6 +246,33 @@ class Portfolio:
             objective value must stay inside ``[min_val, max_val]``.  Both
             bounds are optional (a one-sided range is also valid).
         """
+        if type == "quadratic_utility":
+            risk_aversion = float(kwargs.get("risk_aversion", 1.0))
+            if risk_aversion <= 0:
+                raise ValueError("quadratic_utility requires positive 'risk_aversion'.")
+            target = kwargs.get("target")
+            self.add_objective(
+                type="return",
+                name="mean",
+                enabled=enabled,
+                target=target,
+            )
+            self.add_objective(
+                type="risk",
+                name="var",
+                enabled=enabled,
+                risk_aversion=risk_aversion,
+            )
+            return self
+
+        if type == "L2_reg":
+            gamma = float(
+                kwargs.get("gamma", (arguments or {}).get("gamma", 1.0))
+            )
+            if gamma < 0:
+                raise ValueError("L2_reg requires non-negative 'gamma'.")
+            kwargs["gamma"] = gamma
+
         if name is None:
             name = type
         if multiplier is None:
@@ -543,3 +603,168 @@ class MultLayerPortfolio:
 
     def __repr__(self):
         return f"MultLayerPortfolio(root={self.root.name}, sub={list(self.sub_portfolios.keys())})"
+
+
+def clean_weights(
+    weights: pd.Series | np.ndarray | dict[str, float],
+    cutoff: float = 1e-4,
+    rounding: int | None = 5,
+    renormalize: bool = False,
+) -> pd.Series | np.ndarray | dict[str, float]:
+    """Zero out tiny weights below ``cutoff`` and optionally round or renormalize.
+
+    Value-semantic: never mutates *weights*, and returns the same container type.
+    Defaults to ``renormalize=False`` so tight box upper bounds are not violated.
+    """
+    if isinstance(weights, pd.Series):
+        vals = weights.to_numpy(dtype=float, copy=True)
+    elif isinstance(weights, dict):
+        keys = list(weights.keys())
+        vals = np.array([float(weights[k]) for k in keys], dtype=float)
+    else:
+        vals = np.asarray(weights, dtype=float).copy()
+
+    orig_sum = float(np.sum(vals))
+    vals[np.abs(vals) < cutoff] = 0.0
+
+    if renormalize:
+        new_sum = float(np.sum(vals))
+        if abs(new_sum) > 1e-12 and abs(orig_sum) > 1e-12:
+            vals = vals * (orig_sum / new_sum)
+
+    if rounding is not None:
+        vals = np.round(vals, rounding)
+        vals[vals == 0.0] = 0.0
+
+    if isinstance(weights, pd.Series):
+        return pd.Series(vals, index=weights.index, name=weights.name)
+    if isinstance(weights, dict):
+        return {k: float(v) for k, v in zip(keys, vals)}
+    return vals
+
+
+def check_constraints(
+    weights: pd.Series | np.ndarray | dict[str, float],
+    portfolio: Portfolio,
+    R: pd.DataFrame | np.ndarray | None = None,
+    moments: dict[str, Any] | None = None,
+    tol: float = 1e-6,
+) -> dict[str, Any]:
+    """Verify whether *weights* satisfy all enabled constraints on *portfolio*."""
+    asset_names = list(portfolio.assets.keys())
+    n = len(asset_names)
+    if isinstance(weights, pd.Series):
+        w = weights.reindex(asset_names).to_numpy(dtype=float)
+    elif isinstance(weights, dict):
+        w = np.array([float(weights.get(a, 0.0)) for a in asset_names], dtype=float)
+    else:
+        w = np.asarray(weights, dtype=float).ravel()
+
+    if w.shape != (n,):
+        raise ValueError(f"Expected {n} weights, got shape {w.shape}.")
+
+    c = portfolio.get_constraints()
+    violations: list[str] = []
+    max_violation = 0.0
+
+    def _record(gap: float, msg: str) -> None:
+        nonlocal max_violation
+        if gap > tol:
+            violations.append(msg)
+            max_violation = max(max_violation, float(gap))
+
+    w_sum = float(np.sum(w))
+    if np.isfinite(c["min_sum"]):
+        _record(c["min_sum"] - w_sum, f"weight_sum {w_sum:.6f} < min_sum {c['min_sum']:.6f}")
+    if np.isfinite(c["max_sum"]):
+        _record(w_sum - c["max_sum"], f"weight_sum {w_sum:.6f} > max_sum {c['max_sum']:.6f}")
+
+    lb = c["min"].to_numpy(dtype=float)
+    ub = c["max"].to_numpy(dtype=float)
+    has_pos_limit = any(
+        c.get(k) is not None
+        for k in ("max_pos", "min_pos", "max_pos_long", "max_pos_short", "min_weight")
+    )
+    for i, name in enumerate(asset_names):
+        if has_pos_limit and abs(w[i]) <= tol:
+            continue
+        _record(lb[i] - w[i], f"box min violated for {name}: {w[i]:.6f} < {lb[i]:.6f}")
+        _record(w[i] - ub[i], f"box max violated for {name}: {w[i]:.6f} > {ub[i]:.6f}")
+
+    if c.get("groups") is not None:
+        group_min = c.get("group_min")
+        group_max = c.get("group_max")
+        for idx, grp in enumerate(c["groups"]):
+            indices = [asset_names.index(g) if isinstance(g, str) else int(g) for g in grp]
+            gsum = float(np.sum(w[indices]))
+            if group_min is not None:
+                _record(group_min[idx] - gsum, f"group[{idx}] sum {gsum:.6f} < {group_min[idx]:.6f}")
+            if group_max is not None:
+                _record(gsum - group_max[idx], f"group[{idx}] sum {gsum:.6f} > {group_max[idx]:.6f}")
+
+    if c.get("leverage") is not None:
+        lev = float(np.sum(np.abs(w)))
+        _record(lev - float(c["leverage"]), f"leverage {lev:.6f} > {c['leverage']:.6f}")
+
+    if c.get("div_target") is not None:
+        div = 1.0 - float(np.sum(w**2))
+        _record(float(c["div_target"]) - div, f"diversification {div:.6f} < {c['div_target']:.6f}")
+
+    if c.get("turnover_target") is not None and c.get("weight_initial") is not None:
+        to = float(np.sum(np.abs(w - np.asarray(c["weight_initial"], dtype=float))))
+        _record(to - float(c["turnover_target"]), f"turnover {to:.6f} > {c['turnover_target']:.6f}")
+
+    if c.get("B") is not None:
+        exp = np.asarray(c["B"], dtype=float).T @ w
+        low = np.asarray(c["lower"], dtype=float)
+        high = np.asarray(c["upper"], dtype=float)
+        for k in range(len(exp)):
+            _record(low[k] - exp[k], f"factor[{k}] exposure {exp[k]:.6f} < {low[k]:.6f}")
+            _record(exp[k] - high[k], f"factor[{k}] exposure {exp[k]:.6f} > {high[k]:.6f}")
+
+    for idx, (A, b) in enumerate(zip(c.get("linear_A", []), c.get("linear_b", []))):
+        diff = np.atleast_1d(np.asarray(A, dtype=float) @ w - np.asarray(b, dtype=float))
+        gap = float(np.max(diff))
+        _record(gap, f"linear_A[{idx}] violated by {gap:.6f}")
+
+    for idx, (A_eq, b_eq) in enumerate(zip(c.get("linear_A_eq", []), c.get("linear_b_eq", []))):
+        diff = np.atleast_1d(np.abs(np.asarray(A_eq, dtype=float) @ w - np.asarray(b_eq, dtype=float)))
+        gap = float(np.max(diff))
+        _record(gap, f"linear_A_eq[{idx}] violated by {gap:.6f}")
+
+    active_mask = np.abs(w) > tol
+    long_mask = w > tol
+    short_mask = w < -tol
+    n_pos = int(np.sum(active_mask))
+    n_long = int(np.sum(long_mask))
+    n_short = int(np.sum(short_mask))
+    if c.get("max_pos") is not None and n_pos > int(c["max_pos"]):
+        _record(float(n_pos - int(c["max_pos"])), f"n_positions {n_pos} > max_pos {int(c['max_pos'])}")
+    if c.get("min_pos") is not None and n_pos < int(c["min_pos"]):
+        _record(float(int(c["min_pos"]) - n_pos), f"n_positions {n_pos} < min_pos {int(c['min_pos'])}")
+    if c.get("max_pos_long") is not None and n_long > int(c["max_pos_long"]):
+        _record(float(n_long - int(c["max_pos_long"])), f"n_long {n_long} > max_pos_long {int(c['max_pos_long'])}")
+    if c.get("max_pos_short") is not None and n_short > int(c["max_pos_short"]):
+        _record(float(n_short - int(c["max_pos_short"])), f"n_short {n_short} > max_pos_short {int(c['max_pos_short'])}")
+    if c.get("min_weight") is not None:
+        mw = np.asarray(c["min_weight"], dtype=float)
+        for i in np.where(active_mask)[0]:
+            _record(mw[i] - abs(w[i]), f"min_weight violated for {asset_names[i]}: |{w[i]:.6f}| < {mw[i]:.6f}")
+
+    ret_target = c.get("return_target", c.get("min_return"))
+    if ret_target is not None:
+        mu_vec: np.ndarray | None = None
+        if moments is not None and "mu" in moments:
+            mu_vec = np.asarray(moments["mu"], dtype=float).ravel()
+        elif R is not None:
+            R_arr = R[asset_names].to_numpy(dtype=float) if isinstance(R, pd.DataFrame) else np.asarray(R, dtype=float)
+            mu_vec = np.mean(R_arr, axis=0)
+        if mu_vec is not None:
+            port_ret = float(mu_vec @ w)
+            _record(float(ret_target) - port_ret, f"return {port_ret:.6f} < return_target {float(ret_target):.6f}")
+
+    return {
+        "feasible": len(violations) == 0,
+        "violations": violations,
+        "max_violation": max_violation,
+    }
