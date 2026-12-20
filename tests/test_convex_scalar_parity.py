@@ -17,7 +17,10 @@ from pyfolioanalytics.risk import (
     CVaR,
     EDaR,
     EVaR,
+    RLDaR,
+    RLVaR,
     owa_gmd_weights,
+    owa_l_moment_crm_weights,
     owa_risk,
     semi_MAD,
 )
@@ -39,6 +42,8 @@ def fractional_tail_returns():
         ("CDaR", {"p": 0.95}, lambda w, R: CDaR(w, R, p=0.95)),
         ("EVaR", {"p": 0.95}, lambda w, R: EVaR(w, R, p=0.95)),
         ("EDaR", {"p": 0.95}, lambda w, R: EDaR(w, R, p=0.95)),
+        ("RLVaR", {"p": 0.95, "kappa": 0.3}, lambda w, R: RLVaR(w, R, p=0.95, kappa=0.3)),
+        ("RLDaR", {"p": 0.95, "kappa": 0.3}, lambda w, R: RLDaR(w, R, p=0.95, kappa=0.3)),
         ("MAD", {}, lambda w, R: MAD(w, R)),
         ("semi_MAD", {}, lambda w, R: semi_MAD(w, R)),
         ("UCI", {}, lambda w, R: UCI(w, R)),
@@ -49,6 +54,11 @@ def fractional_tail_returns():
             "OWA",
             {"owa_weights": owa_gmd_weights(73)},
             lambda w, R: owa_risk(w, R, owa_gmd_weights(73)),
+        ),
+        (
+            "OWA",
+            {"owa_weights": owa_l_moment_crm_weights(73, k=3)},
+            lambda w, R: owa_risk(w, R, owa_l_moment_crm_weights(73, k=3)),
         ),
     ],
 )
@@ -130,3 +140,51 @@ def test_multiple_group_constraints_do_not_overwrite(fractional_tail_returns):
     w = res["weights"].values
     assert 0.3 - 1e-5 <= w[0] + w[1] <= 0.5 + 1e-5
     assert 0.5 - 1e-5 <= w[2] + w[3] + w[4] <= 0.7 + 1e-5
+
+
+@pytest.mark.parametrize(
+    "risk_name,risk_args,scalar_fn",
+    [
+        ("StdDev", {}, lambda w, R: float(np.sqrt(w @ np.cov(R, rowvar=False) @ w))),
+        ("CVaR", {"p": 0.95}, lambda w, R: CVaR(w, R, p=0.95)),
+        ("CDaR", {"p": 0.95}, lambda w, R: CDaR(w, R, p=0.95)),
+        ("MAD", {}, lambda w, R: MAD(w, R)),
+    ],
+)
+def test_charnes_cooper_ratio_beats_random_simplex_portfolios(
+    fractional_tail_returns, risk_name, risk_args, scalar_fn
+):
+    """Charnes-Cooper max_ratio solution must dominate 500 random feasible portfolios."""
+    R = fractional_tail_returns + 0.001  # Guarantee strictly positive excess returns
+    port = Portfolio(assets=list(R.columns))
+    port.add_constraint(type="full_investment").add_constraint(type="long_only")
+    port.add_objective(type="return", name="mean")
+    port.add_objective(type="risk", name=risk_name, arguments=risk_args)
+
+    res = optimize_portfolio(R, port, optimize_method="ROI", max_ratio=True)
+    assert res["status"] in ("optimal", "optimal_inaccurate")
+    w_star = res["weights"].values
+    mu = R.mean().values
+    star_ratio = float(mu @ w_star) / scalar_fn(w_star, R.values)
+
+    rng = np.random.default_rng(77)
+    samples = rng.dirichlet(np.ones(R.shape[1]), size=500)
+    max_rand_ratio = max(float(mu @ w) / scalar_fn(w, R.values) for w in samples)
+    assert star_ratio >= max_rand_ratio - 1e-4
+
+
+def test_explicit_moments_kwarg_matches_internal_estimation(fractional_tail_returns):
+    """Passing precomputed moments= explicitly must succeed and match default estimation."""
+    R = fractional_tail_returns
+    port = Portfolio(assets=list(R.columns))
+    port.add_constraint(type="full_investment").add_constraint(type="long_only")
+    port.add_objective(type="risk", name="StdDev")
+
+    moments = set_portfolio_moments(R, port, method="sample")
+    res_auto = optimize_portfolio(R, port, optimize_method="ROI")
+    res_explicit = optimize_portfolio(R, port, optimize_method="ROI", moments=moments)
+
+    assert res_explicit["status"] == res_auto["status"]
+    np.testing.assert_allclose(
+        res_explicit["weights"].values, res_auto["weights"].values, atol=1e-10
+    )

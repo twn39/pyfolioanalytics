@@ -259,6 +259,10 @@ def factor_risk_decomposition(
 def _solve_evar_scalar(losses: np.ndarray, alpha: float) -> float:
     """Shared log-sum-exp minimisation used by EVaR and EDaR."""
     T = len(losses)
+    if T == 0:
+        return 0.0
+    if float(np.ptp(losses)) <= 1e-14:
+        return float(losses[0])
 
     def evar_obj(z: float) -> float:
         if z <= 0:

@@ -281,13 +281,15 @@ def herc_optimization(R: pd.DataFrame, **kwargs) -> pd.Series:
             k = _two_diff_optimal_k(dist, Z, max_k=max_k)
     k = max(1, min(int(k), n))
 
-    # Build dendrogram nodes sorted by merge distance descending
+    # Build dendrogram nodes sorted top-down by (merge distance, node id) descending
     _, raw_nodes = to_tree(Z, rd=True)
-    nodes = sorted(raw_nodes, key=lambda nd: nd.dist, reverse=True)
+    nodes = sorted(raw_nodes, key=lambda nd: (nd.dist, nd.id), reverse=True)
 
-    clustering_inds = fcluster(Z, k, criterion="maxclust")
+    # Use cut_tree consistently for both inter-cluster risk and intra-cluster weights
+    # so tied linkage distances never desynchronize the top k - 1 splits from cluster membership.
+    cut_labels = cut_tree(Z, n_clusters=k).flatten()
     clusters: dict[int, list[int]] = {}
-    for idx, cid in enumerate(clustering_inds):
+    for idx, cid in enumerate(cut_labels):
         clusters.setdefault(int(cid), []).append(idx)
 
     weights = np.ones(n, dtype=float)
@@ -329,9 +331,7 @@ def herc_optimization(R: pd.DataFrame, **kwargs) -> pd.Series:
         weights[right] *= 1.0 - alpha
 
     # Intra-cluster naive inverse-risk allocation
-    cut_labels = cut_tree(Z, n_clusters=k).flatten()
-    for cid in np.unique(cut_labels):
-        c_idx = np.where(cut_labels == cid)[0]
+    for c_idx in clusters.values():
         c_cov = cov[np.ix_(c_idx, c_idx)]
         c_R = R_vals[:, c_idx]
         c_w = _naive_risk_weights(c_R, c_cov, rm=rm, p=p)

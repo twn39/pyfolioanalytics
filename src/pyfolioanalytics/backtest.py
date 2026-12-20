@@ -412,7 +412,7 @@ def backtest_portfolio(
             res = optimize_portfolio(
                 R_train, active_portfolio, optimize_method=optimize_method, **opt_kwargs
             )
-            if res["weights"] is not None:
+            if res.get("weights") is not None:
                 current_weights = res["weights"]
                 has_rebalanced = True
                 opt_info = {

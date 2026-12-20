@@ -235,7 +235,10 @@ class ConvexOptimizer:
             ret_target = return_obj.get("target")
             risk_target = risk_obj.get("target")
             if ret_target is None and risk_target is None:
-                is_ratio_opt = self.kwargs.get("max_ratio", False)
+                is_ratio_opt = bool(
+                    self.kwargs.get("max_ratio", False)
+                    or self.kwargs.get("maxSR", False)
+                )
 
         if is_ratio_opt:
             return self._solve_ratio(return_obj, risk_obj)
@@ -401,6 +404,8 @@ class ConvexOptimizer:
             rf = return_obj["arguments"]["risk_free_rate"]
         elif "risk_free_rate" in self.kwargs:
             rf = self.kwargs["risk_free_rate"]
+        elif "rf" in self.kwargs:
+            rf = self.kwargs["rf"]
 
         obj_expr = -(self.w @ self.mu_robust - self.ret_uncertainty - kappa * rf)
 
