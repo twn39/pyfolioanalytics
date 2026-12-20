@@ -72,11 +72,46 @@ def test_herc_cross_validation(ml_edhec_data):
         leaf_order=True,
     )
 
-    # Parity check
-    # HERC/NCO can be sensitive to numerical differences in solvers and clustering
-    np.testing.assert_allclose(
-        w_py.values, w_rp.values.flatten(), atol=0.1
-    )  # Loose tolerance for initial debug
+    np.testing.assert_allclose(w_py.values, w_rp.values.flatten(), atol=1e-7)
+
+
+@pytest.mark.parametrize("rm", ["MV", "CVaR", "CDaR", "MAD"])
+def test_herc_risk_measures_cross_validation(edhec_data, rm):
+    w_py = herc_optimization(
+        edhec_data, rm=rm, linkage_method="ward", max_k=10, leaf_order=True
+    )
+    port = rp.HCPortfolio(returns=edhec_data)
+    w_rp = port.optimization(
+        model="HERC",
+        codependence="pearson",
+        rm=rm,
+        linkage="ward",
+        max_k=10,
+        leaf_order=True,
+    )
+    np.testing.assert_allclose(w_py.values, w_rp.values.flatten(), atol=1e-7)
+
+
+def test_herc_custom_callable_risk(ml_edhec_data):
+    def l2_loss(w, R_vals):
+        port_ret = R_vals @ w
+        return float(np.sqrt(np.mean(port_ret**2)))
+
+    w = herc_optimization(ml_edhec_data, rm=l2_loss, linkage_method="ward")
+    assert np.isclose(w.sum(), 1.0)
+    assert np.all(w >= 0.0)
+
+
+def test_nco_auto_clusters_and_dbht(edhec_data):
+    w_auto = nco_optimization(edhec_data, linkage_method="ward")
+    assert np.isclose(w_auto.sum(), 1.0)
+    assert np.all(w_auto >= -1e-10)
+
+    w_dbht = herc_optimization(
+        edhec_data, codependence="abs_pearson", clustering="DBHT", rm="MV"
+    )
+    assert np.isclose(w_dbht.sum(), 1.0)
+    assert np.all(w_dbht >= 0.0)
 
 
 def test_nco_cross_validation(stocks_data):

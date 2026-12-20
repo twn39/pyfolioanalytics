@@ -45,22 +45,22 @@ def create_penalized_objective(
             elif obj["type"] == "risk_budget":
                 rc_name = f"pct_contrib_{obj['name']}"
                 if rc_name in measures:
-                    pct_rc = measures[rc_name] * 100.0  # R uses percentages (0-100)
-                    # min/max risk budget limits
+                    pct_rc = np.asarray(measures[rc_name], dtype=float)
+                    # min/max risk budget limits (fractions in [0, 1], matching R)
                     if "max_prisk" in obj and obj["max_prisk"] is not None:
-                        violations = np.maximum(0, pct_rc - obj["max_prisk"])
-                        out += PENALTY * mult * np.sum(violations)
+                        violations = np.maximum(0.0, pct_rc - obj["max_prisk"])
+                        out += PENALTY * mult * float(np.sum(violations))
                     if "min_prisk" in obj and obj["min_prisk"] is not None:
-                        violations = np.maximum(0, obj["min_prisk"] - pct_rc)
-                        out += PENALTY * mult * np.sum(violations)
+                        violations = np.maximum(0.0, obj["min_prisk"] - pct_rc)
+                        out += PENALTY * mult * float(np.sum(violations))
 
                     # Concentration
                     if obj.get("min_difference"):
-                        max_diff = np.sqrt(np.sum((pct_rc / 100.0)**2))
+                        max_diff = float(np.sqrt(np.sum(pct_rc**2)))
                         out += PENALTY * mult * max_diff
                     if obj.get("min_concentration"):
-                        act_hhi = np.sum((pct_rc / 100.0)**2)
-                        min_hhi = np.sum(np.full(n, 1.0/n)**2)
+                        act_hhi = float(np.sum(pct_rc**2))
+                        min_hhi = float(np.sum(np.full(n, 1.0 / n) ** 2))
                         out += PENALTY * mult * abs(act_hhi - min_hhi)
 
             # (4) Weight Concentration Objective (HHI)
@@ -79,12 +79,12 @@ def create_penalized_objective(
 
                 result = _hhi(w, groups=conc_groups)       # groups already 0-based
 
-                if conc_groups is None:
+                if not isinstance(result, dict):
                     # Path A: result is a scalar float.
                     out += PENALTY * float(conc_aversion) * float(result)
                 else:
                     # Path B: result is {'HHI': float, 'Groups_HHI': ndarray}.
-                    group_hhi = result["Groups_HHI"]
+                    group_hhi = np.asarray(result["Groups_HHI"], dtype=float)
                     alpha = np.asarray(conc_aversion, dtype=float)
 
                     if len(alpha) == len(group_hhi):
@@ -232,10 +232,8 @@ def solve_global_heuristic(
     method: str = "DEoptim",
     **kwargs,
 ) -> dict[str, Any]:
-    from scipy.optimize import LinearConstraint, dual_annealing
+    from scipy.optimize import dual_annealing
 
-
-    n = len(moments["mu"])
     bounds = list(zip(constraints["min"].values, constraints["max"].values))
     R = kwargs.get("R")
 
@@ -247,29 +245,56 @@ def solve_global_heuristic(
         # dual_annealing is Python's highly optimized Generalized Simulated Annealing
         res = dual_annealing(objective_fn, bounds, maxiter=max_iter)
     elif method in ["DEoptim", "PSO"]:
-        # We use differential_evolution as a stable and fast alternative/surrogate for PSO
-        lc = LinearConstraint(np.ones(n), constraints["min_sum"], constraints["max_sum"])
+        # Population metaheuristics optimize the penalized objective (matching GenSA & R DEoptim),
+        # avoiding zero-measure equality LinearConstraint infeasibility warnings.
         res = differential_evolution(
             objective_fn,
             bounds,
-            constraints=(lc,),
             maxiter=max_iter,
             popsize=15,
             tol=1e-7,
-            polish=True,
+            polish=False,
         )
     else:
         raise ValueError(f"Unknown heuristic method: {method}")
 
-    w_out = res.x
-    sum_w = np.sum(w_out)
-    if sum_w > 0 and abs(constraints["min_sum"] - constraints["max_sum"]) < 1e-5:
-        w_out = (w_out / sum_w) * constraints["min_sum"]
+    w_out = np.asarray(res.x, dtype=float)
+    min_sum = float(constraints["min_sum"])
+    max_sum = float(constraints["max_sum"])
+    sum_w = float(np.sum(w_out))
+    if sum_w > 0 and abs(min_sum - max_sum) < 1e-5:
+        w_out = (w_out / sum_w) * min_sum
 
+    # Local SLSQP polish on the feasible weight-sum manifold
+    cons = (
+        [{"type": "eq", "fun": lambda w: np.sum(w) - min_sum}]
+        if abs(min_sum - max_sum) < 1e-8
+        else [
+            {"type": "ineq", "fun": lambda w: np.sum(w) - min_sum},
+            {"type": "ineq", "fun": lambda w: max_sum - np.sum(w)},
+        ]
+    )
+    polished = minimize(
+        objective_fn,
+        w_out,
+        method="SLSQP",
+        bounds=bounds,
+        constraints=cons,
+        options={"ftol": 1e-8, "maxiter": 200},
+    )
+    if polished.x is not None and np.all(np.isfinite(polished.x)) and polished.fun <= float(res.fun):
+        w_out = np.asarray(polished.x, dtype=float)
+        obj_val = float(polished.fun)
+    else:
+        obj_val = float(res.fun)
+
+    feasible = bool(np.all(np.isfinite(w_out))) and (
+        min_sum - 1e-4 <= float(np.sum(w_out)) <= max_sum + 1e-4
+    )
     return {
-        "status": "optimal" if res.success else res.message,
+        "status": "optimal" if (res.success or feasible) else str(res.message),
         "weights": w_out,
-        "obj_value": res.fun,
+        "obj_value": obj_val,
     }
 
 
@@ -551,16 +576,9 @@ def solve_milp_cardinality(
         cvx_cons.append(cp.sum(w) >= min_sum)
         cvx_cons.append(cp.sum(w) <= max_sum)
 
-    # 2. Big-M linking: w_i ∈ [lb_i * z_i,  ub_i * z_i]
-    #    Use cp.multiply() for elementwise multiplication (not *, which CVXPY
-    #    1.1+ treats as matrix multiplication and raises a DeprecationWarning).
-    #    Using the weight bounds as M avoids artificially large M values, which
-    #    would cause numerical ill-conditioning.
+    # 2. Big-M linking: w_i ∈ [lb_i * z_i, ub_i * z_i] (handles long-only & shorts)
     cvx_cons.append(w <= cp.multiply(ub, z))
-    if np.any(lb > 1e-12):
-        cvx_cons.append(w >= cp.multiply(lb, z))
-    else:
-        cvx_cons.append(w >= 0.0)
+    cvx_cons.append(w >= cp.multiply(lb, z))
 
     # 3. Cardinality (core constraint)
     cvx_cons.append(cp.sum(z) <= max_pos)
@@ -589,7 +607,7 @@ def solve_milp_cardinality(
                 "obj_value": None,
                 "n_positions": None,
             }
-        alpha = float(args.get("alpha", 0.05))
+        alpha = float(args["alpha"]) if "alpha" in args else 1.0 - float(args.get("p", 0.95))
         T = R.shape[0]
         u = cp.Variable(T, nonneg=True, name="cvar_u")
         xi = cp.Variable(name="cvar_xi")

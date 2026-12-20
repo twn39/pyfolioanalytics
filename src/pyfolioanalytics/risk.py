@@ -276,16 +276,25 @@ def EVaR(weights: np.ndarray, R: np.ndarray, p: float = 0.95) -> float:
     return _solve_evar_scalar(-(R @ weights), 1 - p)
 
 
+def _cvar_from_losses(losses: np.ndarray, alpha: float) -> float:
+    """Exact Rockafellar-Uryasev discrete CVaR with fractional boundary weighting."""
+    sorted_losses = np.sort(losses)[::-1]
+    n = len(sorted_losses)
+    if n == 0:
+        return 0.0
+    alpha_n = alpha * n
+    k = int(np.ceil(alpha_n))
+    if k <= 1:
+        return float(sorted_losses[0])
+    full_sum = float(np.sum(sorted_losses[: k - 1]))
+    frac = alpha_n - (k - 1)
+    return (full_sum + frac * float(sorted_losses[k - 1])) / alpha_n
+
+
 def CDaR(weights: np.ndarray, R: np.ndarray, p: float = 0.95) -> float:
     p_returns = R @ weights
     drawdowns = calculate_drawdowns(p_returns)
-    losses = -drawdowns
-    sorted_losses = np.sort(losses)[::-1]
-    n = len(sorted_losses)
-    cutoff_idx = int(np.ceil((1 - p) * n))
-    if cutoff_idx == 0:
-        return sorted_losses[0]
-    return np.mean(sorted_losses[:cutoff_idx])
+    return _cvar_from_losses(-drawdowns, 1.0 - p)
 
 
 def EDaR(weights: np.ndarray, R: np.ndarray, p: float = 0.95) -> float:
@@ -680,14 +689,8 @@ def numerical_risk_contribution(
 
 
 def CVaR(weights: np.ndarray, R: np.ndarray, p: float = 0.95) -> float:
-    """Historical Conditional Value at Risk (Expected Shortfall)."""
-    port_returns = R @ weights
-    var_threshold = np.percentile(port_returns, 100 * (1 - p))
-    # Average of returns below the VaR threshold
-    tail_returns = port_returns[port_returns <= var_threshold]
-    if len(tail_returns) == 0:
-        return -var_threshold
-    return -np.mean(tail_returns)
+    """Historical Conditional Value at Risk (exact Rockafellar-Uryasev tail mean)."""
+    return _cvar_from_losses(-(R @ weights), 1.0 - p)
 
 
 def hhi(

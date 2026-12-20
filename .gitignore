@@ -17,5 +17,6 @@ wheels/
 .coverage
 .ruff_cache
 .pytest_cache
+.codegraph/
 ANALYSIS_REPORT.md
 

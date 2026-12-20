@@ -9,7 +9,7 @@ from .optimize import optimize_portfolio
 from .portfolio import Portfolio, RegimePortfolio
 
 
-def _infer_periods_per_year(index: pd.DatetimeIndex) -> float:
+def _infer_periods_per_year(index: pd.Index) -> float:
     """Infer the annualisation factor (periods per year) from a DatetimeIndex.
 
     Uses a three-tier fallback strategy:
@@ -31,14 +31,19 @@ def _infer_periods_per_year(index: pd.DatetimeIndex) -> float:
         return 252.0
 
     # ── Tier 1: pd.infer_freq ────────────────────────────────────────────────
-    try:
-        with pd.option_context("future.infer_freq_returns_offset", True):
+    raw_freq: Any = None
+    if isinstance(index, (pd.DatetimeIndex, pd.TimedeltaIndex)):
+        try:
+            with pd.option_context("future.infer_freq_returns_offset", True):
+                raw_freq = pd.infer_freq(index)
+        except Exception:
             raw_freq = pd.infer_freq(index)
-    except Exception:
-        raw_freq = pd.infer_freq(index)
-    freq_str: str | None = (
-        raw_freq.freqstr if hasattr(raw_freq, "freqstr") else raw_freq
-    )
+    if hasattr(raw_freq, "freqstr"):
+        freq_str: str | None = str(raw_freq.freqstr)
+    elif isinstance(raw_freq, str):
+        freq_str = raw_freq
+    else:
+        freq_str = None
     if freq_str is not None:
         m = re.match(r"^(\d+)?(.*)", freq_str.upper())
         multiplier = int(m.group(1)) if m and m.group(1) else 1
@@ -371,6 +376,7 @@ def backtest_portfolio(
     # (e.g. 1%/year → 1/12 % per month for monthly data, not 1/252 % per day).
     _ppy = _infer_periods_per_year(R.index)
     per_period_mgt_fee_rate = management_fee / _ppy
+    has_rebalanced = False
 
     for i in range(len(rebal_dates) - 1):
         start_date = rebal_dates[i]
@@ -400,11 +406,15 @@ def backtest_portfolio(
             else:
                 active_portfolio = portfolio
 
+            opt_kwargs = dict(kwargs)
+            if has_rebalanced and "weight_initial" not in opt_kwargs:
+                opt_kwargs["weight_initial"] = last_eop_weights
             res = optimize_portfolio(
-                R_train, active_portfolio, optimize_method=optimize_method, **kwargs
+                R_train, active_portfolio, optimize_method=optimize_method, **opt_kwargs
             )
             if res["weights"] is not None:
                 current_weights = res["weights"]
+                has_rebalanced = True
                 opt_info = {
                     "date": start_date,
                     "weights": current_weights,

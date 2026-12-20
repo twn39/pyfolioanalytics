@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -6,7 +7,7 @@ from scipy.stats import norm
 
 
 def ac_ranking(
-    R: pd.DataFrame, order: list[int | str], max_value: float | None = None
+    R: pd.DataFrame, order: Sequence[int | str], max_value: float | None = None
 ) -> np.ndarray:
     """
     Asset Ranking based on Almgren and Chriss (2005).

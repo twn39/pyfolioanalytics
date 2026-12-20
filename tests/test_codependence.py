@@ -1,6 +1,10 @@
 import numpy as np
 
-from pyfolioanalytics.codependence import get_codependence_matrix, get_distance_matrix
+from pyfolioanalytics.codependence import (
+    get_codependence_matrix,
+    get_distance_matrix,
+    variation_of_information_matrix,
+)
 
 
 def test_codependence_pearson(stocks_data):
@@ -71,3 +75,36 @@ def test_custom_distance(stocks_data):
     )
     assert res["status"] == "optimal"
     assert len(res["weights"]) == 4
+
+
+def test_codependence_kendall_gerber_and_abs(stocks_data):
+    R = stocks_data.iloc[:, :5]
+
+    kend = get_codependence_matrix(R, method="kendall")
+    np.testing.assert_allclose(kend, R.corr(method="kendall").values, atol=1e-12)
+
+    abs_s = get_codependence_matrix(R, method="abs_spearman")
+    np.testing.assert_allclose(abs_s, np.abs(R.corr(method="spearman").values), atol=1e-12)
+
+    abs_k = get_codependence_matrix(R, method="abs_kendall")
+    np.testing.assert_allclose(abs_k, np.abs(kend), atol=1e-12)
+
+    gerb = get_codependence_matrix(R, method="gerber", threshold=0.5)
+    assert gerb.shape == (5, 5)
+    np.testing.assert_allclose(np.diag(gerb), 1.0, atol=1e-12)
+    np.testing.assert_allclose(gerb, gerb.T, atol=1e-12)
+    assert np.all(gerb >= -1.0) and np.all(gerb <= 1.0)
+
+
+def test_tail_distance_and_normalized_vi(stocks_data):
+    R = stocks_data.iloc[:, :4]
+    td = get_codependence_matrix(R, method="tail", q=0.1)
+    d_tail = get_distance_matrix(td, method="tail")
+    np.testing.assert_allclose(np.diag(d_tail), 0.0, atol=1e-12)
+    assert np.all(d_tail >= 0.0)
+
+    vi = variation_of_information_matrix(R.values, bins=10)
+    assert vi.shape == (4, 4)
+    np.testing.assert_allclose(np.diag(vi), 0.0, atol=1e-12)
+    np.testing.assert_allclose(vi, vi.T, atol=1e-12)
+    assert np.all(vi >= 0.0) and np.all(vi <= 1.0)

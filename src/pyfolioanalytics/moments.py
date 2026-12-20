@@ -1,7 +1,7 @@
 import warnings
 from dataclasses import dataclass
 from dataclasses import fields as _dc_fields
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import numpy as np
 import pandas as pd
@@ -420,7 +420,7 @@ def ccc_garch_moments(R: np.ndarray, mu: np.ndarray | None = None) -> dict[str, 
         y = R_centered[:, i] * scale_factor
 
         # Fit GARCH(1,1)
-        model = arch_model(y, vol="GARCH", p=1, q=1, mean="Zero", dist="normal")
+        model = arch_model(y, vol="garch", p=1, q=1, mean="zero", dist="normal")
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             res = model.fit(disp="off", show_warning=False)
@@ -511,11 +511,11 @@ class MomentConfig:
     # Black-Litterman
     P: "np.ndarray | None" = None
     q: "np.ndarray | None" = None
-    Omega: "np.ndarray | str | None" = None   # accepts 'idzorek'
+    Omega: "np.ndarray | Literal['idzorek'] | None" = None   # accepts 'idzorek'
     view_confidences: "np.ndarray | None" = None  # required when Omega='idzorek'
     Mu: "np.ndarray | None" = None
     Sigma: "np.ndarray | None" = None
-    bl_formulation: str = "meucci"
+    bl_formulation: Literal["meucci", "he_litterman"] = "meucci"
     tau: Any = "auto"
     risk_aversion: float = 2.5
     w_mkt: "np.ndarray | None" = None
@@ -561,7 +561,7 @@ class MomentConfig:
 # Protocols
 # ─────────────────────────────────────────────────────────────────────────────
 
-_FitResult = "np.ndarray | dict[str, Any]"
+type _FitResult = np.ndarray | dict[str, Any]
 
 
 @runtime_checkable
@@ -577,7 +577,7 @@ class CovarianceEstimator(Protocol):
       ``"_mu_from_cov"`` (bool, GARCH/EWMA/Meucci: mu as side-effect).
     """
 
-    def fit(self, R: "pd.DataFrame") -> _FitResult:  # type: ignore[type-arg]
+    def fit(self, R: "pd.DataFrame") -> _FitResult:
         ...
 
 

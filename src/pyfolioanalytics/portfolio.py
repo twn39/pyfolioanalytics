@@ -331,6 +331,14 @@ class Portfolio:
                         res["linear_b_eq"] = []
                     res["linear_A_eq"].append(constr["A_eq"])
                     res["linear_b_eq"].append(constr["b_eq"])
+            elif ctype == "group" and "groups" in res:
+                res["groups"] = list(res["groups"]) + list(constr["groups"])
+                res["group_min"] = list(res["group_min"]) + list(constr["group_min"])
+                res["group_max"] = list(res["group_max"]) + list(constr["group_max"])
+            elif ctype == "factor_exposure" and "B" in res:
+                res["B"] = np.hstack([res["B"], constr["B"]])
+                res["lower"] = np.concatenate([res["lower"], constr["lower"]])
+                res["upper"] = np.concatenate([res["upper"], constr["upper"]])
             else:
                 res.update(
                     {k: v for k, v in constr.items() if k not in ["type", "enabled"]}
@@ -407,7 +415,7 @@ class SubPortfolioConfig:
         ``moment_method``).
     """
 
-    portfolio: "Portfolio"   # type: ignore[type-arg]
+    portfolio: "Portfolio | MultLayerPortfolio"
     optimize_method: str = "ROI"
     search_size: int = 20_000
     kwargs: dict = field(default_factory=dict)
@@ -508,7 +516,7 @@ class MultLayerPortfolio:
         leaves: list[str] = []
         for meta_asset, config in self.sub_portfolios.items():
             sub = config.portfolio if isinstance(config, SubPortfolioConfig) else config
-            if hasattr(sub, "leaf_assets"):
+            if isinstance(sub, MultLayerPortfolio):
                 # Nested MultLayerPortfolio — recurse.
                 leaves.extend(sub.leaf_assets())
             else:

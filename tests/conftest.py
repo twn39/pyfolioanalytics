@@ -33,7 +33,9 @@ def edhec_data():
     path = "data/edhec.csv"
     if not os.path.exists(path):
         pytest.skip("EDHEC data not found.")
-    return pd.read_csv(path, index_col=0, parse_dates=True)
+    df = pd.read_csv(path, index_col=0)
+    df.index = pd.to_datetime(df.index, dayfirst=True)
+    return df
 
 
 @pytest.fixture(scope="session")

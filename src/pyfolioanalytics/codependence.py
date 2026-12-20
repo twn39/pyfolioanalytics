@@ -13,15 +13,33 @@ def get_codependence_matrix(
         return R.corr(method="pearson").values
     elif method == "spearman":
         return R.corr(method="spearman").values
+    elif method == "kendall":
+        return R.corr(method="kendall").values
     elif method == "abs_pearson":
         return np.abs(R.corr(method="pearson").values)
+    elif method == "abs_spearman":
+        return np.abs(R.corr(method="spearman").values)
+    elif method == "abs_kendall":
+        return np.abs(R.corr(method="kendall").values)
+    elif method == "gerber":
+        from .rmt import gerber_statistic
+
+        cov_g = gerber_statistic(
+            R,
+            threshold=float(kwargs.get("threshold", 0.5)),
+            method=int(kwargs.get("gerber_method", 1)),
+            standardize=bool(kwargs.get("standardize", False)),
+        ).values
+        std = np.sqrt(np.maximum(np.diag(cov_g), 1e-24))
+        rho = cov_g / np.outer(std, std)
+        np.fill_diagonal(rho, 1.0)
+        return np.clip(rho, -1.0, 1.0)
     elif method == "distance":
-        # Distance correlation
         return _distance_correlation_matrix(R.values)
     elif method == "mutual_info":
-        return _mutual_info_matrix(R.values, **kwargs)
+        return _mutual_info_matrix(R.values, bins=int(kwargs.get("bins", 20)))
     elif method == "tail":
-        return _tail_dependence_matrix(R.values, **kwargs)
+        return _tail_dependence_matrix(R.values, q=float(kwargs.get("q", 0.05)))
     elif method == "custom" and "custom_matrix" in kwargs:
         return kwargs["custom_matrix"]
     else:
@@ -43,9 +61,11 @@ def get_distance_matrix(
     elif method == "absolute":
         # sqrt(1 - |rho|)
         dist = np.sqrt(1.0 - np.abs(rho))
+    elif method == "tail":
+        # -log(ltd) dissimilarity matching Riskfolio-Lib & PortfolioOptimisers.jl
+        dist = -np.log(np.clip(rho, 1e-12, 1.0))
     elif method == "variation_of_information":
-        # Variation of Information requires Mutual Information as input.
-        # Here we assume `codependence` is the normalized mutual information [0, 1]
+        # Variation of Information from normalized mutual information [0, 1]
         dist = 1.0 - rho
     elif method == "custom" and "custom_distance" in kwargs:
         dist = kwargs["custom_distance"]
@@ -229,6 +249,37 @@ def _mutual_info_matrix(X: np.ndarray, bins: int = 20) -> np.ndarray:
             mi_mat[j, i] = nmi
 
     return mi_mat
+
+
+def variation_of_information_matrix(X: np.ndarray, bins: int = 20) -> np.ndarray:
+    """Normalized Variation of Information matrix: (H(X) + H(Y) - 2*I(X,Y)) / H(X,Y)."""
+    n_samples, n_features = X.shape
+    vi_mat = np.zeros((n_features, n_features))
+
+    binned_X = np.zeros_like(X, dtype=int)
+    entropies = np.zeros(n_features)
+    for i in range(n_features):
+        hist, edges = np.histogram(X[:, i], bins=bins)
+        p = hist / n_samples
+        p = p[p > 0]
+        entropies[i] = -np.sum(p * np.log2(p))
+        binned_X[:, i] = np.digitize(X[:, i], edges[:-1]) - 1
+
+    for i in range(n_features):
+        for j in range(i + 1, n_features):
+            hist2d, _, _ = np.histogram2d(binned_X[:, i], binned_X[:, j], bins=bins)
+            p_xy = hist2d / n_samples
+            p_xy = p_xy[p_xy > 0]
+            h_xy = -np.sum(p_xy * np.log2(p_xy))
+            if h_xy < 1e-12:
+                vi = 0.0
+            else:
+                i_xy = entropies[i] + entropies[j] - h_xy
+                vi = float(np.clip((h_xy - i_xy) / h_xy, 0.0, 1.0))
+            vi_mat[i, j] = vi
+            vi_mat[j, i] = vi
+
+    return vi_mat
 
 
 def _tail_dependence_matrix(X: np.ndarray, q: float = 0.05) -> np.ndarray:

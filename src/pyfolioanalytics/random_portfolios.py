@@ -190,16 +190,16 @@ def rp_transform(
     portfolios = [w_start]
     w_curr = w_start.copy()
 
-    # 2. Random Walk via Pairwise Transformation
-    while len(portfolios) < permutations:
+    # 2. Random Walk via Pairwise Transformation (bounded to avoid infinite loop on zero-slack bounds)
+    max_iter = int(kwargs.get("max_iter", max(permutations * 20, 2000)))
+    steps = 0
+    while len(portfolios) < permutations and steps < max_iter:
+        steps += 1
         # Pick two random assets
         idx = np.random.choice(n, 2, replace=False)
         i, j = idx[0], idx[1]
 
         # Determine available slack for movement
-        # w_i can increase by up to (max_w[i] - w_i)
-        # w_j can decrease by up to (w_j - min_w[j])
-        # Delta is the amount to move from j to i
         max_delta = min(max_w[i] - w_curr[i], w_curr[j] - min_w[j])
         min_delta = -min(w_curr[i] - min_w[i], max_w[j] - w_curr[j])
 
@@ -208,12 +208,8 @@ def rp_transform(
             w_curr[i] += delta
             w_curr[j] -= delta
 
-            # Record if significant move or just periodically
             if abs(delta) > 1e-6:
                 portfolios.append(w_curr.copy())
-        else:
-            # Stalled, try to re-seed or just continue
-            pass
 
     return np.array(portfolios)[:permutations]
 

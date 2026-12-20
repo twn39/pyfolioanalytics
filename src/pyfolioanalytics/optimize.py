@@ -1,3 +1,5 @@
+import copy
+from collections.abc import Callable
 from dataclasses import fields as _dc_fields
 from typing import Any
 
@@ -31,8 +33,10 @@ from .risk import (
 )
 from .solvers import (
     solve_cla,
+    solve_global_heuristic,
     solve_kelly,
     solve_mdiv,
+    solve_milp_cardinality,
     solve_noc,
     solve_nonlinear,
 )
@@ -43,6 +47,22 @@ _MOMENT_CONFIG_KEYS: frozenset[str] = frozenset(
     f.name for f in _dc_fields(MomentConfig)
 )
 
+_ML_SOLVERS: dict[str, Callable[..., pd.Series]] = {
+    "HRP": hrp_optimization,
+    "HERC": herc_optimization,
+    "NCO": nco_optimization,
+}
+
+_ROBUST_CONSTRAINT_KEYS: tuple[str, ...] = (
+    "delta_mu",
+    "robust_mu_type",
+    "sigma_mu",
+    "k_mu",
+    "robust_sigma_type",
+    "sigma_sigma",
+    "k_sigma",
+)
+
 
 def calculate_objective_measures(
     weights: np.ndarray,
@@ -50,7 +70,7 @@ def calculate_objective_measures(
     objectives: list[dict[str, Any]],
     R: np.ndarray | None = None,
     constraints: dict[str, Any] | None = None,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     measures = {}
     mu = moments.get("mu")
     sigma = moments.get("sigma")
@@ -187,83 +207,190 @@ def _check_returns(R: pd.DataFrame | np.ndarray | None):
         raise ValueError("Historical returns 'R' contain infinite values.")
 
 
-def optimize_portfolio(
-    R: pd.DataFrame, portfolio: Portfolio | Any, optimize_method: str = "ROI", **kwargs
+def _solve_random_portfolio(
+    R: pd.DataFrame,
+    portfolio: Portfolio,
+    moments: dict[str, Any],
+    constraints: dict[str, Any],
+    **kwargs: Any,
+) -> dict[str, Any]:
+    rp_kwargs = kwargs.copy()
+    permutations = rp_kwargs.pop("permutations", 2000)
+    rp_method = rp_kwargs.pop("rp_method", "transform")
+    rp_weights = random_portfolios(
+        portfolio, permutations=permutations, method=rp_method, **rp_kwargs
+    )
+
+    if len(rp_weights) == 0:
+        return {
+            "weights": None,
+            "status": "infeasible",
+            "moments": moments,
+            "portfolio": portfolio,
+        }
+
+    best_score = float("inf")
+    best_w = None
+    best_measures: dict[str, Any] = {}
+    R_vals = R.values
+    enabled_objs = [obj for obj in portfolio.objectives if obj.get("enabled", True)]
+    RPENALTY = 1e4
+
+    for w in rp_weights:
+        measures = calculate_objective_measures(
+            w, moments, enabled_objs, R=R_vals, constraints=constraints
+        )
+        penalty = 0.0
+        if "max_pos" in constraints:
+            pos_count = int(np.sum(np.abs(w) > 1e-6))
+            if pos_count > constraints["max_pos"]:
+                penalty += (pos_count - constraints["max_pos"]) * RPENALTY
+
+        score = penalty
+        for obj in enabled_objs:
+            mult = obj.get("multiplier", 1.0)
+            val = measures.get(obj["name"], 0.0)
+            obj_type = obj.get("type", "")
+            target = obj.get("target")
+
+            if obj_type == "minmax":
+                obj_min = obj.get("min_val")
+                obj_max = obj.get("max_val")
+                if obj_min is not None and val < obj_min:
+                    score += RPENALTY * mult * (obj_min - val)
+                if obj_max is not None and val > obj_max:
+                    score += RPENALTY * mult * (val - obj_max)
+            elif obj_type == "weight_concentration":
+                conc_aversion = obj.get("conc_aversion", 0.0)
+                conc_groups = obj.get("conc_groups")
+                result = hhi(w, groups=conc_groups)
+                if not isinstance(result, dict):
+                    score += RPENALTY * float(conc_aversion) * float(result)
+                else:
+                    group_hhi_arr = np.asarray(result["Groups_HHI"], dtype=float)
+                    alpha = np.asarray(conc_aversion, dtype=float)
+                    if len(alpha) == len(group_hhi_arr):
+                        score += RPENALTY * float(np.dot(alpha, group_hhi_arr))
+            elif target is not None:
+                score += RPENALTY * abs(mult) * abs(val - target)
+                score += mult * val
+            else:
+                score += mult * val
+
+        if score < best_score:
+            best_score = score
+            best_w = w
+            best_measures = measures
+
+    return {
+        "weights": pd.Series(best_w, index=R.columns),
+        "objective_measures": best_measures,
+        "status": "optimal",
+        "moments": moments,
+        "portfolio": portfolio,
+    }
+
+
+def _solve_convex_or_cardinality(
+    R: pd.DataFrame,
+    portfolio: Portfolio,
+    moments: dict[str, Any],
+    constraints: dict[str, Any],
+    enabled_objs: list[dict[str, Any]],
+    **kwargs: Any,
+) -> dict[str, Any] | None:
+    risk_obj = next(
+        (
+            o
+            for o in enabled_objs
+            if o.get("type") in ["risk", "portfolio_risk_objective"]
+        ),
+        None,
+    )
+    risk_name = risk_obj.get("name", "StdDev") if risk_obj else "StdDev"
+
+    if risk_name == "L_Moment_CRM":
+        w_owa = owa_l_moment_crm_weights(
+            R.shape[0],
+            **(risk_obj.get("arguments", {}) if risk_obj and risk_obj.get("arguments") else {}),
+        )
+        opt_portfolio = copy.deepcopy(portfolio)
+        for o in opt_portfolio.objectives:
+            if o.get("name") == "L_Moment_CRM":
+                o["name"] = "OWA"
+                o.setdefault("arguments", {})["owa_weights"] = w_owa
+        risk_name = "OWA"
+        opt_objs = opt_portfolio.objectives
+    else:
+        opt_objs = portfolio.objectives
+
+    if risk_name not in RISK_STRATEGIES and risk_name != "var":
+        return None
+
+    max_pos = constraints.get("max_pos")
+    assets_keys = list(portfolio.assets.keys())
+    R_values = R.values
+
+    if max_pos is not None and max_pos < len(assets_keys):
+        result = solve_milp_cardinality(
+            moments, constraints, opt_objs, max_pos=max_pos, R=R_values
+        )
+        if result.get("weights") is not None:
+            return result
+
+        # Two-step heuristic fallback when MILP cannot handle the cone type
+        relaxed = ConvexOptimizer(
+            moments, constraints, opt_objs, R=R_values, **kwargs
+        ).solve()
+        if relaxed.get("status") not in ["optimal", "optimal_inaccurate"]:
+            return relaxed
+
+        top_indices = np.argsort(relaxed["weights"])[-max_pos:]
+        locked = constraints.copy()
+        locked_max = locked["max"].copy()
+        locked_min = locked["min"].copy()
+        mask = np.ones(len(assets_keys), dtype=bool)
+        mask[top_indices] = False
+        locked_max.iloc[mask] = locked_min.iloc[mask]
+        locked["max"] = locked_max
+        return ConvexOptimizer(
+            moments, locked, opt_objs, R=R_values, **kwargs
+        ).solve()
+
+    return ConvexOptimizer(
+        moments, constraints, opt_objs, R=R_values, **kwargs
+    ).solve()
+
+
+def _optimize_single_layer(
+    R: pd.DataFrame, portfolio: Portfolio, optimize_method: str = "ROI", **kwargs: Any
 ) -> dict[str, Any]:
     _check_returns(R)
 
-    # 1. Dispatch Multi-Layer
-    if (
-        hasattr(portfolio, "sub_portfolios")
-        and len(getattr(portfolio, "sub_portfolios", {})) > 0
-    ):
-        # Forward optimize_method explicitly so the root portfolio uses it;
-        # before this fix optimize_method was silently dropped here.
-        return optimize_portfolio_multi_layer(
-            R, portfolio, optimize_method=optimize_method, **kwargs
-        )
-
-    # 2. Setup Moments
-    # Pre-filter kwargs to MomentConfig fields so that solver/optimizer
-    # kwargs (solver, itermax, permutations, …) never reach the moment
-    # estimator.  Responsibility for separation lives here at the call
-    # boundary, not inside MomentConfig.
     moment_method = kwargs.get("moment_method", "sample")
     moment_kwargs = {k: v for k, v in kwargs.items() if k in _MOMENT_CONFIG_KEYS}
-    moment_config = MomentConfig(method=moment_method, **moment_kwargs)
-    moments = set_portfolio_moments(R, portfolio, config=moment_config)
+    moments = set_portfolio_moments(
+        R, portfolio, config=MomentConfig(method=moment_method, **moment_kwargs)
+    )
 
-    # 3. Setup Constraints
     constraints = portfolio.get_constraints()
-    for k in [
-        "delta_mu",
-        "robust_mu_type",
-        "sigma_mu",
-        "k_mu",
-        "robust_sigma_type",
-        "sigma_sigma",
-        "k_sigma",
-    ]:
+    for k in _ROBUST_CONSTRAINT_KEYS:
         if k in kwargs:
             constraints[k] = kwargs[k]
+    if "weight_initial" in kwargs and (
+        "turnover_target" in constraints or "ptc" in constraints
+    ):
+        w_init = kwargs["weight_initial"]
+        if isinstance(w_init, pd.Series):
+            w_init = w_init.reindex(list(portfolio.assets.keys())).fillna(0.0).values
+        constraints["weight_initial"] = np.asarray(w_init, dtype=float)
 
-    # 4. Specialized ML methods
-    if optimize_method == "HRP":
-        w_hrp = hrp_optimization(R, **kwargs)
+    if optimize_method in _ML_SOLVERS:
+        w_ml = _ML_SOLVERS[optimize_method](R, **kwargs)
         return {
-            "weights": w_hrp,
+            "weights": w_ml,
             "objective_measures": calculate_objective_measures(
-                w_hrp.values,
-                moments,
-                portfolio.objectives,
-                R=R.values,
-                constraints=constraints,
-            ),
-            "status": "optimal",
-            "moments": moments,
-            "portfolio": portfolio,
-        }
-    if optimize_method == "HERC":
-        w_herc = herc_optimization(R, **kwargs)
-        return {
-            "weights": w_herc,
-            "objective_measures": calculate_objective_measures(
-                w_herc.values,
-                moments,
-                portfolio.objectives,
-                R=R.values,
-                constraints=constraints,
-            ),
-            "status": "optimal",
-            "moments": moments,
-            "portfolio": portfolio,
-        }
-    if optimize_method == "NCO":
-        w_nco = nco_optimization(R, **kwargs)
-        return {
-            "weights": w_nco,
-            "objective_measures": calculate_objective_measures(
-                w_nco.values,
+                w_ml.values,
                 moments,
                 portfolio.objectives,
                 R=R.values,
@@ -274,242 +401,56 @@ def optimize_portfolio(
             "portfolio": portfolio,
         }
 
-    # 5. Random Portfolios Engine
     if optimize_method == "random":
-        rp_kwargs = kwargs.copy()
-        permutations = rp_kwargs.pop("permutations", 2000)
-        rp_method = rp_kwargs.pop("rp_method", "transform")
-        # generate random portfolios
-        rp_weights = random_portfolios(
-            portfolio, permutations=permutations, method=rp_method, **rp_kwargs
-        )
+        return _solve_random_portfolio(R, portfolio, moments, constraints, **kwargs)
 
-        if len(rp_weights) == 0:
-            return {
-                "weights": None,
-                "status": "infeasible",
-                "moments": moments,
-                "portfolio": portfolio,
-            }
-
-        best_score = float("inf")
-        best_w = None
-        best_measures = {}
-        R_vals = R.values if R is not None else None
-
-        enabled_objs = [obj for obj in portfolio.objectives if obj.get("enabled", True)]
-
-        for w in rp_weights:
-            measures = calculate_objective_measures(
-                w, moments, enabled_objs, R=R_vals, constraints=constraints
-            )
-
-            # Penalize constraint violations
-            penalty = 0.0
-
-            # Position Limit Penalty
-            if "max_pos" in constraints:
-                pos_count = np.sum(w > 1e-6)
-                if pos_count > constraints["max_pos"]:
-                    penalty += (pos_count - constraints["max_pos"]) * 1e4
-
-            # Score objective — mirrors R's constrained_objective scoring.
-            score = penalty
-            RPENALTY = 1e4
-            for obj in enabled_objs:
-                mult = obj.get("multiplier", 1.0)
-                val = measures.get(obj["name"], 0.0)
-                obj_type = obj.get("type", "")
-                target = obj.get("target")
-
-                if obj_type == "minmax":
-                    # Penalise only when the value escapes [min_val, max_val].
-                    obj_min = obj.get("min_val")
-                    obj_max = obj.get("max_val")
-                    if obj_min is not None and val < obj_min:
-                        score += RPENALTY * mult * (obj_min - val)
-                    if obj_max is not None and val > obj_max:
-                        score += RPENALTY * mult * (val - obj_max)
-                elif obj_type == "weight_concentration":
-                    # Inline HHI — only weights needed, no moment estimation.
-                    # Groups are already 0-based (normalised in add_objective).
-                    conc_aversion = obj.get("conc_aversion", 0.0)
-                    conc_groups   = obj.get("conc_groups")
-                    result = hhi(w, groups=conc_groups)
-                    if conc_groups is None:
-                        score += RPENALTY * float(conc_aversion) * float(result)
-                    else:
-                        group_hhi_arr = result["Groups_HHI"]
-                        alpha = np.asarray(conc_aversion, dtype=float)
-                        if len(alpha) == len(group_hhi_arr):
-                            score += RPENALTY * float(np.dot(alpha, group_hhi_arr))
-                elif target is not None:
-                    score += RPENALTY * abs(mult) * abs(val - target)
-                    score += mult * val
-                else:
-                    score += mult * val
-
-            if score < best_score:
-                best_score = score
-                best_w = w
-                best_measures = measures
-
-        final_w = pd.Series(best_w, index=R.columns)
-        return {
-            "weights": final_w,
-            "objective_measures": best_measures,
-            "status": "optimal",
-            "moments": moments,
-            "portfolio": portfolio,
-        }
-
-    # 6. Direct optimization for specific measures
-    result = None
     enabled_objs = [obj for obj in portfolio.objectives if obj.get("enabled", True)]
-    opt_objs = portfolio.objectives
     has_risk_budget = any(obj.get("type") == "risk_budget" for obj in enabled_objs)
+    result: dict[str, Any] | None = None
 
-    if not has_risk_budget and optimize_method not in [
-        "Kelly",
-        "MDIV",
-        "NOC",
-        "CLA",
-        "random",
-        "HRP",
-        "HERC",
-        "NCO",
-    ]:
-        risk_obj = next(
-            (
-                o
-                for o in enabled_objs
-                if o.get("type") in ["risk", "portfolio_risk_objective"]
-            ),
-            None,
+    if optimize_method in ("DEoptim", "GenSA", "PSO"):
+        result = solve_global_heuristic(
+            moments,
+            constraints,
+            portfolio.objectives,
+            method=optimize_method,
+            R=R.values,
+            **kwargs,
         )
-        risk_name = risk_obj.get("name", "StdDev") if risk_obj else "StdDev"
-
-        if risk_name == "L_Moment_CRM":
-            import copy
-
-            from .risk import owa_l_moment_crm_weights
-
-            w_owa = owa_l_moment_crm_weights(
-                R.shape[0], **risk_obj.get("arguments", {}) if risk_obj and risk_obj.get("arguments") else {}
+    elif optimize_method == "Kelly":
+        result = solve_kelly(R.values, constraints, **kwargs)
+    elif optimize_method == "MDIV":
+        result = solve_mdiv(moments, constraints, **kwargs)
+    elif optimize_method == "NOC":
+        result = solve_noc(R.values, moments, constraints, portfolio.objectives, **kwargs)
+    elif optimize_method == "CLA":
+        result = solve_cla(moments, constraints, portfolio.objectives, **kwargs)
+    elif has_risk_budget:
+        result = ConvexOptimizer(
+            moments, constraints, portfolio.objectives, R=R.values, **kwargs
+        ).solve()
+        if result.get("status") not in ["optimal", "optimal_inaccurate"]:
+            result = solve_nonlinear(
+                moments, constraints, portfolio.objectives, R=R.values, **kwargs
             )
-            opt_portfolio = copy.deepcopy(portfolio)
-            for o in opt_portfolio.objectives:
-                if o.get("name") == "L_Moment_CRM":
-                    o["name"] = "OWA"
-                    if "arguments" not in o:
-                        o["arguments"] = {}
-                    o["arguments"]["owa_weights"] = w_owa
-            risk_name = "OWA"
-            opt_objs = opt_portfolio.objectives
-        else:
-            opt_objs = portfolio.objectives
+    else:
+        result = _solve_convex_or_cardinality(
+            R, portfolio, moments, constraints, enabled_objs, **kwargs
+        )
+        if result is None:
+            result = ConvexOptimizer(
+                moments, constraints, portfolio.objectives, R=R.values, **kwargs
+            ).solve()
 
-        if risk_name in RISK_STRATEGIES or risk_name in ["var"]:
-            max_pos = constraints.get("max_pos")
-            assets_keys = list(portfolio.assets.keys())
-            R_values = R.values if R is not None else None
+    status = result.get("status", "failed")
+    if (
+        optimize_method in ("DEoptim", "GenSA", "PSO")
+        and result.get("weights") is not None
+        and status not in ("optimal", "feasible", "optimal_inaccurate")
+    ):
+        status = "optimal_inaccurate"
 
-            if max_pos is not None and max_pos < len(assets_keys):
-                # ── Primary path: exact MILP cardinality solver ───────────────
-                # Supported risk types (StdDev, CVaR, MAD, SemiVar) are solved
-                # exactly via branch-and-bound (CVXPY + HiGHS).  Unsupported
-                # cone types (EVaR, RLVaR, …) return weights=None and we fall
-                # through to the two-step heuristic below.
-                from .solvers import solve_milp_cardinality
-                result = solve_milp_cardinality(
-                    moments, constraints, opt_objs,
-                    max_pos=max_pos, R=R_values,
-                )
-
-                # ── Fallback path: two-step heuristic ────────────────────────
-                # Triggered when MILP solver cannot handle the risk type or
-                # encounters a numerical failure.
-                if result.get("weights") is None:
-                    opt = ConvexOptimizer(
-                        moments, constraints, opt_objs,
-                        R=R_values, **kwargs,
-                    )
-                    relaxed_result = opt.solve()
-
-                    if relaxed_result.get("status") in ["optimal", "optimal_inaccurate"]:
-                        w_relaxed = relaxed_result["weights"]
-                        top_indices = np.argsort(w_relaxed)[-max_pos:]
-
-                        locked_constraints = constraints.copy()
-                        locked_max = locked_constraints["max"].copy()
-                        locked_min = locked_constraints["min"].copy()
-
-                        mask = np.ones(len(assets_keys), dtype=bool)
-                        mask[top_indices] = False
-                        locked_max.iloc[mask] = locked_min.iloc[mask]
-                        locked_constraints["max"] = locked_max
-
-                        opt_locked = ConvexOptimizer(
-                            moments, locked_constraints, opt_objs,
-                            R=R_values, **kwargs,
-                        )
-                        result = opt_locked.solve()
-                    else:
-                        result = relaxed_result
-            else:
-                opt = ConvexOptimizer(
-                    moments,
-                    constraints,
-                    opt_objs,
-                    R=R_values,
-                    **kwargs,
-                )
-                result = opt.solve()
-
-
-    if result is None:
-        if optimize_method in ["DEoptim", "GenSA", "PSO"]:
-            from .solvers import solve_global_heuristic
-            result = solve_global_heuristic(
-                moments, constraints, portfolio.objectives, method=optimize_method, R=R.values if R is not None else None, **kwargs
-            )
-        elif optimize_method == "Kelly":
-            result = solve_kelly(R.values, constraints, **kwargs)
-        elif optimize_method == "MDIV":
-            result = solve_mdiv(moments, constraints, **kwargs)
-        elif optimize_method == "NOC":
-            result = solve_noc(
-                R.values, moments, constraints, portfolio.objectives, **kwargs
-            )
-        elif optimize_method == "CLA":
-            result = solve_cla(moments, constraints, portfolio.objectives, **kwargs)
-        elif has_risk_budget:
-            # We first attempt exact convex risk parity for cohesive measures (Spinu formulation)
-            opt = ConvexOptimizer(
-                moments, constraints, opt_objs, R=R.values if R is not None else None, **kwargs
-            )
-            result = opt.solve()
-            if result.get("status") not in ["optimal", "optimal_inaccurate"]:
-                # Fallback to SLSQP nonlinear penalty if exact approach fails or measure is not supported
-                result = solve_nonlinear(
-                    moments,
-                    constraints,
-                    portfolio.objectives,
-                    R=R.values if R is not None else None,
-                    **kwargs,
-                )
-        else:
-            # Fallback (should be covered by ConvexOptimizer now)
-            opt = ConvexOptimizer(
-                moments,
-                constraints,
-                opt_objs,
-                R=R.values if R is not None else None,
-                **kwargs,
-            )
-            result = opt.solve()
-
-    if result.get("status") in ["optimal", "feasible", "optimal_inaccurate"]:
+    if status in ["optimal", "feasible", "optimal_inaccurate"]:
         w = result["weights"]
         assets_keys = list(portfolio.assets.keys())
         return {
@@ -517,17 +458,31 @@ def optimize_portfolio(
             "objective_measures": calculate_objective_measures(
                 w, moments, portfolio.objectives, R=R.values, constraints=constraints
             ),
-            "status": result["status"],
+            "status": status,
             "moments": moments,
             "portfolio": portfolio,
         }
-    else:
-        return {
-            "status": result.get("status", "failed"),
-            "message": result.get("message", "Optimization failed"),
-            "moments": moments,
-            "portfolio": portfolio,
-        }
+    return {
+        "status": result.get("status", "failed"),
+        "message": result.get("message", "Optimization failed"),
+        "moments": moments,
+        "portfolio": portfolio,
+    }
+
+
+def optimize_portfolio(
+    R: pd.DataFrame, portfolio: Portfolio | Any, optimize_method: str = "ROI", **kwargs
+) -> dict[str, Any]:
+    """Optimize a single-layer ``Portfolio`` or hierarchical ``MultLayerPortfolio``."""
+    _check_returns(R)
+    if (
+        hasattr(portfolio, "sub_portfolios")
+        and len(getattr(portfolio, "sub_portfolios", {})) > 0
+    ):
+        return optimize_portfolio_multi_layer(
+            R, portfolio, optimize_method=optimize_method, **kwargs
+        )
+    return _optimize_single_layer(R, portfolio, optimize_method=optimize_method, **kwargs)
 
 
 def optimize_portfolio_multi_layer(
@@ -588,15 +543,25 @@ def optimize_portfolio_multi_layer(
             sub_asset_names = list(sub_port.assets.keys())
         R_sub = R[sub_asset_names]
 
-        # ── Optimise this sub-portfolio with its own independent parameters ──
-        # search_size is mapped to `permutations` (the random-engine kwarg).
-        res = optimize_portfolio(
-            R_sub,
-            sub_port,
-            optimize_method=sub_method,
-            permutations=sub_search_size,   # maps R's search_size → random engine
-            **sub_kwargs,
-        )
+        if (
+            hasattr(sub_port, "sub_portfolios")
+            and len(getattr(sub_port, "sub_portfolios", {})) > 0
+        ):
+            res = optimize_portfolio_multi_layer(
+                R_sub,
+                sub_port,
+                optimize_method=sub_method,
+                permutations=sub_search_size,
+                **sub_kwargs,
+            )
+        else:
+            res = _optimize_single_layer(
+                R_sub,
+                sub_port,
+                optimize_method=sub_method,
+                permutations=sub_search_size,
+                **sub_kwargs,
+            )
         sub_results[meta_asset] = res
 
         # Proxy return series = weighted leaf returns of the sub-portfolio.
@@ -613,7 +578,7 @@ def optimize_portfolio_multi_layer(
         meta_R = pd.concat([meta_R, R[other_assets]], axis=1)
 
     # ── Optimise root portfolio with the top-level method ────────────────────
-    root_res = optimize_portfolio(
+    root_res = _optimize_single_layer(
         meta_R, portfolio.root, optimize_method=optimize_method, **kwargs
     )
 

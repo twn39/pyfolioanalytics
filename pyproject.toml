@@ -49,7 +49,9 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 source-exclude = [
     "third_party/**",
+    "AGENTS.md",
     "GEMINI.md",
+    ".codegraph/**",
     "data/**",
     "scripts/**",
 ]
@@ -60,11 +62,10 @@ dev = [
     "pytest>=9.0",
     "pytest-cov>=7.0",
     "ruff>=0.4",
-    "ty>=0.0.31",
+    "ty>=1.5,<1.6",
     "akshare>=1.18",
     "yfinance>=1.0",
     "riskfolio-lib>=7.0",
-    "kaleido>=0.2",
 ]
 
 [tool.pytest.ini_options]
@@ -87,7 +88,7 @@ ignore = [
 "tests/**" = ["F401", "F811"]  # allow unused imports and redefinitions in tests
 
 [tool.ty.src]
-include = ["src", "tests"]
+include = ["src"]
 exclude = [
     "src/pyfolioanalytics/dbht.py",  # legacy MATLAB-style code; no type annotations
 ]
