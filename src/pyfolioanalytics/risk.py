@@ -92,14 +92,21 @@ def ES(
             + (z**3 - 3 * z) * ex_kurt / 24
             - (2 * z**3 - 5 * z) * (skew**2) / 36
         )
-        return -(p_ret + p_sd * (-norm.pdf(z_m) / alpha))
+        # Boudt-Peterson-Croux (2008) 2nd-order Edgeworth integral over (-inf, z_m]
+        edgeworth_factor = (
+            1.0
+            + (skew / 6.0) * (z_m**3)
+            + (ex_kurt / 24.0) * (z_m**4 - 2.0 * z_m**2 - 1.0)
+            + (skew**2 / 72.0) * (z_m**6 - 9.0 * z_m**4 + 9.0 * z_m**2 + 3.0)
+        )
+        return -(p_ret - p_sd * (norm.pdf(z_m) / alpha) * edgeworth_factor)
     else:
         return -(p_ret + p_sd * (-norm.pdf(z) / alpha))
 
 
 def calculate_drawdowns(p_returns: np.ndarray) -> np.ndarray:
     cum_ret = np.cumsum(p_returns)
-    peak = np.maximum.accumulate(cum_ret)
+    peak = np.maximum.accumulate(np.maximum(cum_ret, 0.0))
     return cum_ret - peak
 
 
@@ -509,7 +516,10 @@ def RLDaR(
 def owa_risk(weights: np.ndarray, R: np.ndarray, owa_weights: np.ndarray) -> float:
     losses = -(R @ weights)
     sorted_losses = np.sort(losses)[::-1]
-    return np.dot(owa_weights, sorted_losses)
+    w_owa = np.asarray(owa_weights, dtype=float)
+    if np.any(np.diff(w_owa) > 1e-12):
+        w_owa = np.sort(w_owa)[::-1]
+    return float(np.dot(w_owa, sorted_losses))
 
 
 def owa_l_moment_weights(T: int, k: int = 2) -> np.ndarray:
@@ -618,11 +628,8 @@ def owa_l_moment_crm_weights(
             return np.ones(T) / T  # Fallback
 
         phis = phi.value.flatten()
-        a = (ws @ phis.reshape(-1, 1)).flatten()
-        w = a[::-1]
-        for i in range(1, len(w)):
-            w[i] = np.min(w[: i + 1])
-        return w
+        phis = phis / np.sum(phis)
+        return (ws @ phis.reshape(-1, 1)).flatten()
 
 
 def owa_gmd_weights(T: int) -> np.ndarray:

@@ -205,7 +205,7 @@ def FindDisjoint(Adj, Cliq):
     T = np.zeros(N)
     IndxTotal = np.arange(0, N)
     IndxNot = np.argwhere(
-        np.logical_and(IndxTotal != Cliq[0], IndxTotal != Cliq[1], IndxTotal != Cliq[2])
+        (IndxTotal != Cliq[0]) & (IndxTotal != Cliq[1]) & (IndxTotal != Cliq[2])
     )
     Temp[np.int32(Cliq), :] = 0
     Temp[:, np.int32(Cliq)] = 0

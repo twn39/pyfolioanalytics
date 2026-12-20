@@ -174,11 +174,11 @@ def centroid_ranking(N: int) -> np.ndarray:
     np.ndarray
         Centroid vector in descending order (highest ranking first).
     """
-    # c_n = 1/n * sum_{i=n}^N (1/i)
+    # Almgren-Chriss simplex centroid: c_n = (1/N) * sum_{i=n}^N (1/i), sum(c) == 1
     c = np.zeros(N)
     inv_i = 1.0 / np.arange(1, N + 1)
     for n in range(1, N + 1):
-        c[n - 1] = np.mean(inv_i[n - 1 :])
+        c[n - 1] = np.sum(inv_i[n - 1 :]) / N
     return c
 
 

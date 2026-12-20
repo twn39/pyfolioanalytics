@@ -106,48 +106,30 @@ class DiscreteAllocation:
             buy_prices.append(price)
             tickers.append(ticker)
 
-        # Second round: Fill remaining funds by minimizing deficit
+        # Second round: Fill remaining funds by minimizing positive weight deficit
+        ideal_weights = np.array([w for _, w in self.weights], dtype=float)
         while available_funds > 0:
             current_vals = np.array(buy_prices) * np.array(shares_bought)
             current_total = np.sum(current_vals)
 
             if current_total == 0:
-                # If nothing bought in round 1, just pick the one with highest weight
-                ideal_weights = np.array([w for _, w in self.weights])
-                idx = np.argmax(ideal_weights)
+                scores = ideal_weights
             else:
                 current_weights = current_vals / current_total
-                ideal_weights = np.array([w for _, w in self.weights])
-                deficit = ideal_weights - current_weights
-                idx = np.argmax(deficit)
+                scores = ideal_weights - current_weights
 
-            ticker = tickers[idx]
-            price = buy_prices[idx]
-
-            # Find next best if can't afford
-            if price > available_funds:
-                # Try to find any asset that fits
-                found = False
-                # Sort remaining by deficit
-                if current_total > 0:
-                    deficit = (
-                        ideal_weights
-                        - (np.array(buy_prices) * np.array(shares_bought))
-                        / current_total
-                    )
-                    sort_idx = np.argsort(deficit)[::-1]
-                    for i in sort_idx:
-                        if buy_prices[i] <= available_funds:
-                            idx = i
-                            ticker = tickers[idx]
-                            price = buy_prices[idx]
-                            found = True
-                            break
-                if not found:
+            sort_idx = np.argsort(scores)[::-1]
+            bought = False
+            for i in sort_idx:
+                if scores[i] <= 0:
                     break
-
-            shares_bought[idx] += 1
-            available_funds -= price
+                if buy_prices[i] <= available_funds:
+                    shares_bought[i] += 1
+                    available_funds -= buy_prices[i]
+                    bought = True
+                    break
+            if not bought:
+                break
 
         self.allocation = self._remove_zero_positions(dict(zip(tickers, shares_bought)))
         return self.allocation, available_funds
@@ -194,9 +176,10 @@ class DiscreteAllocation:
             self.allocation = self._remove_zero_positions(self.allocation)
             return self.allocation, long_leftover + short_leftover
 
-        prices = self.latest_prices.values
+        tickers = [t for t, _ in self.weights]
+        prices = np.array([self.latest_prices[t] for t in tickers], dtype=float)
         n = len(prices)
-        ideal_weights = np.array([w for _, w in self.weights])
+        ideal_weights = np.array([w for _, w in self.weights], dtype=float)
 
         x = cp.Variable(n, integer=True)
         remaining_funds = self.total_portfolio_value - prices @ x

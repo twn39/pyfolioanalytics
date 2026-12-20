@@ -31,7 +31,14 @@ def _infer_periods_per_year(index: pd.DatetimeIndex) -> float:
         return 252.0
 
     # ── Tier 1: pd.infer_freq ────────────────────────────────────────────────
-    freq_str: str | None = pd.infer_freq(index)
+    try:
+        with pd.option_context("future.infer_freq_returns_offset", True):
+            raw_freq = pd.infer_freq(index)
+    except Exception:
+        raw_freq = pd.infer_freq(index)
+    freq_str: str | None = (
+        raw_freq.freqstr if hasattr(raw_freq, "freqstr") else raw_freq
+    )
     if freq_str is not None:
         m = re.match(r"^(\d+)?(.*)", freq_str.upper())
         multiplier = int(m.group(1)) if m and m.group(1) else 1
@@ -169,11 +176,12 @@ class BacktestResult:
             )
 
             # Sortino Ratio
-            downside_ret = ret_series[ret_series < 0]
-            downside_vol = downside_ret.std() * np.sqrt(ppy)
+            mar = risk_free_rate / ppy
+            downside_diff = np.minimum(ret_series - mar, 0.0)
+            downside_dev = float(np.sqrt(np.mean(downside_diff**2))) * np.sqrt(ppy)
             sortino = (
-                (excess_ret.mean() * np.sqrt(ppy)) / downside_vol
-                if downside_vol > 0
+                (excess_ret.mean() * ppy) / downside_dev
+                if downside_dev > 0
                 else np.nan
             )
 

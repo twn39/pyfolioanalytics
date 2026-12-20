@@ -367,7 +367,8 @@ class RegimePortfolio:
         return self.portfolios[regime]
 
     def clear_objectives(self):
-        self.objectives = []
+        for p in self.portfolios.values():
+            p.clear_objectives()
         return self
 
     def copy(self):
@@ -521,7 +522,10 @@ class MultLayerPortfolio:
         return leaves
 
     def clear_objectives(self):
-        self.objectives = []
+        self.root.clear_objectives()
+        for config in self.sub_portfolios.values():
+            sub = config.portfolio if isinstance(config, SubPortfolioConfig) else config
+            sub.clear_objectives()
         return self
 
     def copy(self):

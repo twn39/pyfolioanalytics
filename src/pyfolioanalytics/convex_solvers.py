@@ -35,11 +35,13 @@ class ConvexOptimizer:
 
         self.mu_robust = moments["mu"].flatten()
         self.ret_uncertainty = 0.0
+        self.kappa: Any = 1.0
 
     def add_constraint(self, constraint):
         self.cp_constraints.append(constraint)
 
     def _build_base_constraints(self, kappa: Any = 1.0):
+        self.kappa = kappa
         c = self.constraints
         w = self.w  # w acts as y in ratio case
 
@@ -142,9 +144,14 @@ class ConvexOptimizer:
         robust_mu_type = c.get("robust_mu_type", "box")
         delta_mu = c.get("delta_mu")
         if delta_mu is not None:
+            delta_mu_vals = np.broadcast_to(
+                np.asarray(delta_mu, dtype=float).ravel(), (self.n,)
+            )
             if robust_mu_type == "box":
                 if np.all(c["min"].values >= 0):
-                    self.mu_robust = self.mu_robust - delta_mu.values
+                    self.mu_robust = self.mu_robust - delta_mu_vals
+                else:
+                    self.ret_uncertainty = delta_mu_vals @ cp.abs(w)
             elif robust_mu_type == "ellipsoidal" and c.get("sigma_mu") is not None:
                 G_mu = np.linalg.cholesky(c["sigma_mu"]).T
                 k_mu = c.get("k_mu", 1.0)
@@ -442,11 +449,16 @@ class MeanVarianceStrategy(RiskModelStrategy):
             )
             optimizer.add_constraint(E >> 0)
 
+            kappa_block = (
+                cp.reshape(optimizer.kappa, (1, 1), order="C")
+                if isinstance(optimizer.kappa, cp.Expression)
+                else np.array([[float(optimizer.kappa)]])
+            )
             L = cp.vstack(
                 [
                     cp.hstack([W, cp.reshape(optimizer.w, (optimizer.n, 1), order="C")]),
                     cp.hstack(
-                        [cp.reshape(optimizer.w, (1, optimizer.n), order="C"), np.array([[1.0]])]
+                        [cp.reshape(optimizer.w, (1, optimizer.n), order="C"), kappa_block]
                     ),
                 ]
             )
@@ -741,7 +753,7 @@ class LPMStrategy(RiskModelStrategy):
 
         lpm = cp.Variable(T)
         optimizer.add_constraint(lpm >= 0)
-        optimizer.add_constraint(lpm >= rf - optimizer.R @ optimizer.w)
+        optimizer.add_constraint(lpm >= rf * optimizer.kappa - optimizer.R @ optimizer.w)
 
         if p == 1:
             return cp.sum(lpm) / T
@@ -775,7 +787,7 @@ class SemiStdDevStrategy(RiskModelStrategy):
         mar = arguments.get("mar", arguments.get("rf", 0.0))
 
         d = cp.Variable(T, nonneg=True)
-        optimizer.add_constraint(d >= mar - optimizer.R @ optimizer.w)
+        optimizer.add_constraint(d >= mar * optimizer.kappa - optimizer.R @ optimizer.w)
         # sqrt(||d||_2^2 / T) = ||d||_2 / sqrt(T)
         return cp.norm(d, 2) / np.sqrt(T)
 

@@ -23,26 +23,32 @@ def marchenko_pastur_pdf(x: np.ndarray, q: float, sigma2: float = 1.0) -> np.nda
     return pdf
 
 
-def find_max_eigenvalue(eigenvalues: np.ndarray, q: float) -> tuple[float, float]:
+def find_max_eigenvalue(
+    eigenvalues: np.ndarray, q: float, b_width: float = 0.01, pts: int = 1000
+) -> tuple[float, float]:
     """
-    Find the maximum eigenvalue that belongs to the noise component.
+    Find the maximum eigenvalue that belongs to the noise component by fitting
+    the Marchenko-Pastur PDF against a Gaussian KDE of the empirical spectrum.
     Returns (e_max, fitted_sigma2).
-    Histogram is computed once and captured in closure to avoid redundant work
-    inside the scalar minimiser (which may call the objective hundreds of times).
     """
-    # Pre-compute empirical PDF once — eigenvalues don't change during fitting
-    hist, bin_edges = np.histogram(eigenvalues, bins=1000, density=True)
-    bin_centers = (bin_edges[:-1] + bin_edges[1:]) / 2
+    from sklearn.neighbors import KernelDensity
+
+    evals = np.asarray(eigenvalues, dtype=float).reshape(-1, 1)
+    kde = KernelDensity(kernel="gaussian", bandwidth=b_width).fit(evals)
 
     def _fit_err(sigma2: float) -> float:
         if sigma2 <= 0:
             return 1e10
-        pdf_theo = marchenko_pastur_pdf(bin_centers, q, sigma2)
-        return float(np.sum((hist - pdf_theo) ** 2))
+        e_min = sigma2 * (1.0 - np.sqrt(1.0 / q)) ** 2
+        e_max = sigma2 * (1.0 + np.sqrt(1.0 / q)) ** 2
+        x = np.linspace(e_min, e_max, pts)
+        pdf_theo = marchenko_pastur_pdf(x, q, sigma2)
+        pdf_emp = np.exp(kde.score_samples(x.reshape(-1, 1)))
+        return float(np.sum((pdf_emp - pdf_theo) ** 2))
 
     res = minimize_scalar(_fit_err, bounds=(1e-5, 1.0), args=(), method="bounded")
-    sigma2 = res.x
-    e_max = sigma2 * (1 + np.sqrt(1.0 / q)) ** 2
+    sigma2 = float(res.x)
+    e_max = sigma2 * (1.0 + np.sqrt(1.0 / q)) ** 2
     return e_max, sigma2
 
 
@@ -79,18 +85,25 @@ def denoise_covariance(
         if n_noise == 0:
             return sigma
 
-    vals_denoised = np.copy(vals)
-    if method == "spectral":
-        vals_denoised[-n_noise:] = 1e-10
-    elif method == "fixed":
-        avg_noise = np.mean(vals[-n_noise:])
-        vals_denoised[-n_noise:] = avg_noise
-    elif method == "shrunk":
-        avg_noise = np.mean(vals[-n_noise:])
-        vals_denoised[-n_noise:] = alpha * vals[-n_noise:] + (1 - alpha) * avg_noise
+    if method == "shrunk":
+        # López de Prado targeted shrinkage: shrink off-diagonals of noise corr1
+        n_facts = len(vals) - n_noise
+        vecs_l, vals_l = vecs[:, :n_facts], vals[:n_facts]
+        vecs_r, vals_r = vecs[:, n_facts:], vals[n_facts:]
+        corr0 = (vecs_l * vals_l) @ vecs_l.T
+        corr1 = (vecs_r * vals_r) @ vecs_r.T
+        corr_denoised = corr0 + alpha * corr1 + (1.0 - alpha) * np.diag(np.diag(corr1))
+    else:
+        vals_denoised = np.copy(vals)
+        if method == "spectral":
+            vals_denoised[-n_noise:] = 1e-10
+        elif method == "fixed":
+            avg_noise = np.mean(vals[-n_noise:])
+            vals_denoised[-n_noise:] = avg_noise
+        else:
+            raise ValueError(f"Unknown denoising method: {method}")
 
-    # Reconstruction
-    corr_denoised = vecs @ np.diag(vals_denoised) @ vecs.T
+        corr_denoised = vecs @ np.diag(vals_denoised) @ vecs.T
 
     # Rescale to ensure diagonal is 1.0
     d = np.diag(corr_denoised)
@@ -147,23 +160,32 @@ def gerber_statistic(
     return pd.DataFrame(sigma, index=R.columns, columns=R.columns)
 
 
-def detone_covariance(sigma: np.ndarray, n_components: int = 1) -> np.ndarray:
+def detone_covariance(
+    sigma: np.ndarray, n_components: int = 1, is_correlation: bool = False
+) -> np.ndarray:
     """
-    Remove the market component (first principal components) from covariance.
-    Eigenvalues are set to a small positive value rather than 0 to keep the
-    matrix invertible (avoids singular covariance passed to MVO solvers).
+    Remove the market component (leading principal components) in correlation space
+    and map back to covariance using the original asset volatilities.
+    Leading eigenvalues are floored at 1e-8 rather than 0 to keep the matrix PD.
     """
-    vals, vecs = np.linalg.eigh(sigma)
+    if not is_correlation:
+        std = np.sqrt(np.diag(sigma))
+        corr = sigma / np.outer(std, std)
+    else:
+        corr = sigma
+
+    vals, vecs = np.linalg.eigh(corr)
     idx = np.argsort(vals)[::-1]
     vals = vals[idx]
     vecs = vecs[:, idx]
 
     vals_detoned = np.copy(vals)
-    # Use a tiny positive floor instead of 0 so the matrix stays positive-definite
     vals_detoned[:n_components] = 1e-8
 
-    sigma_detoned = vecs @ np.diag(vals_detoned) @ vecs.T
-    return sigma_detoned
+    corr_detoned = (vecs * vals_detoned) @ vecs.T
+    if not is_correlation:
+        return corr_detoned * np.outer(std, std)
+    return corr_detoned
 
 
 def bootstrap_uncertainty_set(

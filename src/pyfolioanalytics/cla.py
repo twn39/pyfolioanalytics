@@ -177,8 +177,10 @@ class CLA:
                     )
 
                     if (
-                        self.ls[-1] is None or lam < self.ls[-1]
-                    ) and lam > self._infnone(l_out):
+                        lam is not None
+                        and (self.ls[-1] is None or lam < self.ls[-1])
+                        and lam > self._infnone(l_out)
+                    ):
                         l_out, i_out = lam, idx
 
             if self._infnone(l_in) < 0 and self._infnone(l_out) < 0:

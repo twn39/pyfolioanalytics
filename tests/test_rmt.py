@@ -108,14 +108,22 @@ def test_gerber_statistic():
 
 
 def test_detone_covariance():
-    np.random.seed(42)
-    sigma = np.diag([4.0, 3.0, 2.0, 1.0])
+    # Correlated 1-factor covariance matrix with strong market mode
+    std = np.array([2.0, 1.5, 1.0, 0.5])
+    corr = np.full((4, 4), 0.8)
+    np.fill_diagonal(corr, 1.0)
+    sigma = corr * np.outer(std, std)
 
     detoned = detone_covariance(sigma, n_components=1)
     vals = np.linalg.eigvalsh(detoned)
-    # The largest eigenvalue (which was 4.0) should be dropped to a very small positive value (~1e-8)
     assert np.min(vals) > 0
-    assert np.max(vals) <= 3.01  # Should be close to 3.0 now
+    # Removing the market correlation mode strongly reduces the top eigenvalue
+    assert np.max(vals) < np.max(np.linalg.eigvalsh(sigma)) * 0.5
+    # Correlation-space detoning with is_correlation=True floors the top corr eigenvalue
+    detoned_corr = detone_covariance(corr, n_components=1, is_correlation=True)
+    corr_vals = np.linalg.eigvalsh(detoned_corr)
+    assert np.isclose(np.min(corr_vals), 1e-8, atol=1e-10)
+    assert np.allclose(corr_vals[1:], 0.2, atol=1e-10)
 
 
 def test_bootstrap_uncertainty_set():

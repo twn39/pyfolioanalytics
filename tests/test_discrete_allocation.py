@@ -18,18 +18,15 @@ def test_greedy_portfolio_long_only():
     da = DiscreteAllocation(weights, latest_prices, total_portfolio_value=total_val)
     allocation, leftover = da.greedy_portfolio()
 
-    # AAPL: 0.5 * 10000 / 150 = 33.33 -> 33 shares
-    # GOOG: 0.5 * 10000 / 2800 = 1.78 -> 1 share
-    # Total spent: 33 * 150 + 1 * 2800 = 4950 + 2800 = 7750
+    # Round 1:
+    # AAPL: floor(0.5 * 10000 / 150) = 33 shares ($4950, 63.9% of invested)
+    # GOOG: floor(0.5 * 10000 / 2800) = 1 share ($2800, 36.1% of invested)
     # Leftover: 10000 - 7750 = 2250
-    # Round 2: Can we buy more GOOG? No (2800 > 2250). Can we buy more AAPL? Yes (150 < 2250).
-    # Buying as many AAPL as possible: 2250 // 150 = 15 shares.
-    # Final AAPL: 33 + 15 = 48 shares.
-    # Total spent: 48 * 150 + 1 * 2800 = 7200 + 2800 = 10000. Leftover: 0.
-
-    assert allocation["AAPL"] == 48
+    # Round 2: Only GOOG has positive deficit (0.5 - 0.361 > 0), but 2800 > 2250.
+    # AAPL already has negative deficit, so stop without overweighting AAPL (matches PyPortfolioOpt).
+    assert allocation["AAPL"] == 33
     assert allocation["GOOG"] == 1
-    assert leftover == 0
+    assert leftover == 2250
 
 
 def test_lp_portfolio_long_only():

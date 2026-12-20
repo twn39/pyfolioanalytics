@@ -229,8 +229,18 @@ class TestTauAuto:
         res_auto     = black_litterman(
             simple_data, P, q, formulation="he_litterman", tau="auto"
         )
-        # tau=0.05 ≠ 1/120=0.0083... → results must differ
-        assert not np.allclose(res_explicit["mu"], res_auto["mu"])
+        # With proportional default Omega = diag(tau * P Sigma P'), tau cancels in mu
+        # but enters posterior sigma = (1 + tau) Sigma - ...
+        assert not np.allclose(res_explicit["sigma"], res_auto["sigma"])
+        # With a fixed explicit Omega, tau also changes posterior mu
+        Omega_fixed = np.array([[1e-4]])
+        res_explicit_fixed = black_litterman(
+            simple_data, P, q, Omega=Omega_fixed, formulation="he_litterman", tau=0.05
+        )
+        res_auto_fixed = black_litterman(
+            simple_data, P, q, Omega=Omega_fixed, formulation="he_litterman", tau="auto"
+        )
+        assert not np.allclose(res_explicit_fixed["mu"], res_auto_fixed["mu"])
 
 
 # ──────────────────────────────────────────────────────────────────────────────

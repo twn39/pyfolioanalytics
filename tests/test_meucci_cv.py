@@ -64,5 +64,6 @@ def test_meucci_ranking_cv():
 
 def test_centroid_ranking():
     c = centroid_ranking(3)
-    expected = np.array([11 / 18, 5 / 12, 1 / 3])
+    expected = np.array([11 / 18, 5 / 18, 2 / 18])
     np.testing.assert_allclose(c, expected)
+    np.testing.assert_allclose(c.sum(), 1.0)

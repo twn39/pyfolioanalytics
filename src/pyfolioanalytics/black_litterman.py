@@ -251,8 +251,12 @@ def black_litterman(
     # ── Omega: three modes ─────────────────────────────────────────────────────
     PSP = P @ Sigma @ P.T       # K × K — used by both formulations
     if Omega is None:
-        # Default: He-Litterman proportional prior (matches R)
-        Omega = PSP
+        if formulation == "he_litterman":
+            # He & Litterman (1999) proportional diagonal prior: diag(tau * P Sigma P')
+            Omega = np.diag(np.diag(tau_val * PSP))
+        else:
+            # Meucci / R PortfolioAnalytics default: P Sigma P'
+            Omega = PSP
     elif isinstance(Omega, str) and Omega == "idzorek":
         # Idzorek shorthand: derive Ω from percentage view confidences.
         # Use tau=1 for Meucci (Sigma is already the full prior covariance;
