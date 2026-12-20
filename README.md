@@ -1,6 +1,6 @@
 # PyFolioAnalytics
 
-[![Python Version](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![Python Version](https://img.shields.io/badge/python-3.12%2B-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![PyPI version](https://img.shields.io/pypi/v/pyfolioanalytics.svg)](https://pypi.org/project/pyfolioanalytics/)
 
@@ -12,7 +12,7 @@
 
 ### 1. 组合规格与复杂约束 (Portfolio Specification)
 复刻了 R 语言 `portfolio.spec` 的核心逻辑，支持高度灵活的约束组合：
--   **资产分配约束**: `box` (权重上下限), `group` (组约束), `position_limit` (最大持仓数)。
+-   **资产分配约束**: `box` (权重上下限), `group` (组约束，支持多组非覆盖叠加), `position_limit` (最大持仓数，支持 HiGHS 精确 MILP 求解及卖空 Big-M 建模)。
 -   **预算与杠杆**: `full_investment` (权重和为1), `dollar_neutral` (多空对冲), `leverage_exposure` (毛杠杆限制，支持 130/30)。
 -   **风控偏离限制**: 
     -   `factor_exposure`: 限制风格/宏观因子的 Beta 暴露。
@@ -27,7 +27,7 @@
 -   **主观观点整合**: `Meucci Entropy Pooling` (支持解析梯度) 与 `Black-Litterman`（支持 **Meucci** 和 **He-Litterman** 双公式）。
     -   **Idzorek 置信方法**: 通过 `idzorek_omega()` 或 `Omega="idzorek"` 直接以百分比置信度（0~100%）代替手工指定的方差矩阵，大幅降低 BL 参数化难度。
 -   **稳健估计**: `MinCovDet` (鲁棒协方差), `Ledoit-Wolf` / `OAS` (收缩估计), `Semi-Covariance`。
--   **随机矩阵理论 (RMT)**: 特征值去噪（Fixed, Spectral, Shrink 方法）。
+-   **随机矩阵理论 (RMT)**: 特征值去噪（`fixed`, `spectral`, `shrunk` 方法）与相关系数空间去音（`detone_covariance`）。
 -   **高阶矩**: 样本及统计因子模型（SFM）生成的 **共偏度 (M3)** 和 **共峰度 (M4)** 矩阵；支持因子模型收缩。
 -   **类型安全估计器 API**: `MomentConfig` dataclass 替代 `**kwargs` 散打，配合 `register_cov_estimator` / `register_mu_estimator` 装饰器支持用户自定义估计器插件注册。
 
@@ -47,9 +47,9 @@
     -   **比率全局优化 (Ratio Optimization)**: 内置 **Charnes-Cooper 变换**，使得各种风险比率（如 Sharpe Ratio, STARR, Martin Ratio）能转化为凸规划被直接秒解出全局最优点。
 -   **风险平价**: `ERC` (等风险贡献) 的非线性精确求解。
 -   **有效前沿**: **CLA** (关键线算法) 实现带约束的精确前沿描绘。
--   **机器学习优化**: 
-    -   `HRP` (分层风险平价), `HERC` (分层等风险贡献), `NCO` (嵌套聚类优化)。
-    -   支持 **DBHT** (有向气泡层次树) 聚类算法。
+-   **机器学习与图论优化**:
+    -   `HRP` (分层风险平价), `HERC` (真树状图分裂分层等风险贡献，支持 Two-Diff Gap 自动选簇与 `MV`/`StdDev`/`CVaR`/`CDaR`/`MAD`/`equal`/自定义风险度量), `NCO` (支持自动选簇的嵌套聚类优化)。
+    -   支持 **DBHT** (有向气泡层次树) 聚类以及多相关性/距离度量（`pearson`、`spearman`、`kendall`、`abs_*`、`gerber`、`distance`、`mutual_info`、`tail` $-\log$ 距离与归一化信息变异 `variation_of_information_matrix`）。
 -   **非凸与启发式搜索**: 支持 `rp_sample` (网格随机采样), `rp_grid`, 以及基于 Simplex 变换的随机生成，用于复杂非凸空间的完全覆盖搜索。
 
 ### 5. 架构与实务功能
@@ -65,21 +65,39 @@
 
 本项目每一项核心算法均通过了与 R 语言 `PortfolioAnalytics` 原生库的对比验证：
 -   **验证数据集**: 包含 `edhec` 策略数据及 2020-2026 年真实股票数据。
--   **自动化断言**: 在 `tests/` 下有超过 **400 个测试用例**，确保 Python 与 R 的计算结果在 `1e-7` 精度下一致。
--   **透明逻辑**: 所有基准生成的 R 脚本均保留在 `scripts/` 目录，供用户复现。
+-   **自动化断言**: 在 `tests/` 下有超过 **450 个测试用例**（含凸优化与标量风险双向契约测试），确保 Python 与 R / Riskfolio-Lib 的计算结果在 `1e-7` 精度下一致；CI 集成 `ruff`、`ty` 静态类型检查与 `pytest`。
+-   **透明逻辑**: 所有基准生成的 R / Python / Julia 脚本均保留在 `scripts/` 目录，供用户复现。
+
+## 🚀 快速安装与开发
+
+```bash
+uv add pyfolioanalytics
+
+# 本地开发质量门禁
+uv run ruff check src tests
+uv run ty check
+uv run pytest -q
+```
 
 ## 📚 官方文档
 
 欢迎查阅模块化的详细开发与使用文档（包含核心数学原理说明及丰富的代码示例）：
 
-0. **[构建与验证量化投资组合的标准流程](docs/workflow.md)** - 强烈建议初学者阅读，涵盖从参数估计到滚动回测的完整量化流水线！
-1. **[快速入门指南 (Quickstart)](docs/tutorial_1_quickstart.md)** - 5 分钟上手构建你的第一个均值-方差最优投资组合。
-2. **[组合规格定义 (Portfolio Specification)](docs/portfolio_specification.md)** - 详解如何使用 `portfolio.py` 声明复杂的业务约束（如多空、杠杆、换手率、风险预算等）。
-3. **[参数与矩估计 (Parameter Estimation)](docs/parameter_estimation.md)** - 探讨 `moments.py` 与 `rmt.py` 中的高阶统计矩估计技术（去噪、收缩、Black-Litterman 等）。
-4. **[风险度量与测度 (Risk Measures)](docs/risk_measures.md)** - 深入 `risk.py`，了解 VaR、CVaR、CDaR、OWA 等前沿稳健风险度量的数学定义与应用。
-5. **[核心优化引擎 (Optimization Engine)](docs/optimization.md)** - 解析 `optimize.py` 与 `solvers.py` 如何将你的声明转化为 CVXPY 凸优化或启发式问题并极速求解。
-6. **[机器学习与图论配置 (Machine Learning)](docs/machine_learning.md)** - 指导如何使用 `ml.py` 和 `dbht.py` 构建基于网络拓扑和层次聚类的现代投资组合（如 HRP, HERC）。
-7. **[回测与可视化 (Backtesting & Plots)](docs/backtest_and_plots.md)** - 使用 `backtest.py` 引擎进行带费率的滚动回测，并使用 `plots.py` 生成专业的交互式风险归因图表。
+### 实战教程系列
+0. **[构建与验证量化投资组合的标准流程](docs/workflow.md)** - 涵盖从参数估计到滚动回测的完整量化流水线。
+1. **[教程 1：快速入门指南 (Quickstart)](docs/tutorial_1_quickstart.md)** - 5 分钟上手构建均值-方差最优投资组合。
+2. **[教程 2：高级约束配置](docs/tutorial_2_advanced_constraints.md)** - 组约束、多组叠加、换手率、交易成本与风险预算。
+3. **[教程 3：滚动回测引擎](docs/tutorial_3_backtesting.md)** - 定期调仓、净值/换手/费率核算与统计指标。
+4. **[教程 4：前瞻性参数估计](docs/tutorial_4_parameter_estimation.md)** - EWMA、Boudt 清洗、收缩与去噪协方差。
+5. **[教程 5：前沿风险度量](docs/tutorial_5_advanced_risk_measures.md)** - CVaR、CDaR、EVaR 等尾部与回撤控制。
+
+### 模块参考文档
+- **[组合规格定义 (Portfolio Specification)](docs/portfolio_specification.md)** - 详解 `portfolio.py` 的约束、目标、Regime 与多层组合声明。
+- **[参数与矩估计 (Parameter Estimation)](docs/parameter_estimation.md)** - `moments.py`、`rmt.py`、`black_litterman.py` 与自定义估计器注册。
+- **[风险度量与测度 (Risk Measures)](docs/risk_measures.md)** - `risk.py` 的参数/历史尾部风险、回撤、OWA 与风险归因。
+- **[核心优化引擎 (Optimization Engine)](docs/optimization.md)** - `optimize.py`、`convex_solvers.py` 与 `solvers.py` 求解器路由与配置。
+- **[机器学习与图论配置 (Machine Learning)](docs/machine_learning.md)** - `ml.py`、`dbht.py` 与 `codependence.py` 的 HRP/HERC/NCO 实战。
+- **[回测与可视化 (Backtesting & Plots)](docs/backtest_and_plots.md)** - `backtest.py` 引擎与 `plots.py` 交互式图表组件。
 
 ---
 *量化研究的精准桥梁。*

@@ -367,11 +367,13 @@ def _optimize_single_layer(
 ) -> dict[str, Any]:
     _check_returns(R)
 
-    moment_method = kwargs.get("moment_method", "sample")
-    moment_kwargs = {k: v for k, v in kwargs.items() if k in _MOMENT_CONFIG_KEYS}
-    moments = set_portfolio_moments(
-        R, portfolio, config=MomentConfig(method=moment_method, **moment_kwargs)
-    )
+    moments = kwargs.pop("moments", None)
+    if moments is None:
+        moment_method = kwargs.get("moment_method", "sample")
+        moment_kwargs = {k: v for k, v in kwargs.items() if k in _MOMENT_CONFIG_KEYS}
+        moments = set_portfolio_moments(
+            R, portfolio, config=MomentConfig(method=moment_method, **moment_kwargs)
+        )
 
     constraints = portfolio.get_constraints()
     for k in _ROBUST_CONSTRAINT_KEYS:
