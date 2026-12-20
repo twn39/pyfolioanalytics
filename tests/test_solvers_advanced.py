@@ -1,10 +1,13 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 from pyfolioanalytics.portfolio import Portfolio
 from pyfolioanalytics.solvers import solve_global_heuristic
 
 
+@pytest.mark.filterwarnings("ignore:differential evolution didn't find a solution:UserWarning")
+@pytest.mark.filterwarnings("ignore:delta_grad == 0.0:UserWarning")
 def test_solve_deoptim_smoke():
     np.random.seed(42)
     T, N = 50, 4

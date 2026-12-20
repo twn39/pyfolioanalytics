@@ -20,7 +20,9 @@ def test_cross_solver_stability(stocks_data):
     port.add_objective(type="risk", name="StdDev")
 
     # 1. Force SCS Solver (First-order Splitting Conic Solver)
-    res_scs = optimize_portfolio(R, port, optimize_method="ROI", solver="SCS")
+    res_scs = optimize_portfolio(
+        R, port, optimize_method="ROI", solver="SCS", solver_kwargs={"eps": 1e-6}
+    )
     assert res_scs["status"] in ["optimal", "optimal_inaccurate"]
     w_scs = res_scs["weights"]
 

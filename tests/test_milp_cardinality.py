@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from pyfolioanalytics.solvers import solve_milp_cardinality
 
@@ -184,6 +185,7 @@ class TestMaxPosIntegration:
         n_pos = int(np.sum(res["weights"].values > 1e-6))
         assert n_pos <= 3, f"max_pos=3 violated: got {n_pos} positions"
 
+    @pytest.mark.filterwarnings("ignore:Solution may be inaccurate:UserWarning")
     def test_optimize_portfolio_max_pos_evar_fallback(self):
         """EVaR with max_pos falls back gracefully to two-step heuristic."""
         from pyfolioanalytics.optimize import optimize_portfolio

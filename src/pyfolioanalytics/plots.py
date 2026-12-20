@@ -646,35 +646,62 @@ def plot_return_histogram(
     Adds vertical lines indicating Value at Risk (VaR) and Conditional Value at Risk (CVaR/ES)
     at the specified significance level alpha.
     """
-    import plotly.figure_factory as ff
+    from scipy.stats import gaussian_kde
 
     # Drop NaNs
     rets = returns.dropna()
     if len(rets) == 0:
         return go.Figure()
 
+    rets_arr = rets.to_numpy(dtype=float)
+
     # Calculate VaR (historical simulation)
     # Note: VaR/CVaR in risk.py are defined on losses (positive values),
     # but for the histogram X-axis, we want the actual negative return threshold.
-    var_threshold = np.percentile(rets.values, alpha * 100)
+    var_threshold = np.percentile(rets_arr, alpha * 100)
 
     # Calculate CVaR/ES (Expected Shortfall)
-    # We can use the risk.py function which expects weights=1 and R=rets.values.reshape(-1, 1)
-    # Alternatively, direct calculation:
     tail_losses = rets[rets <= var_threshold]
     cvar_threshold = tail_losses.mean() if len(tail_losses) > 0 else var_threshold
 
+    data_min = float(rets_arr.min())
+    data_max = float(rets_arr.max())
+    bin_size = (data_max - data_min) / 50 if data_max > data_min else 1.0
+
     # Create distribution plot with histogram and KDE
-    fig = ff.create_distplot(
-        [rets.values],
-        group_labels=["Returns"],
-        bin_size=(rets.max() - rets.min()) / 50,
-        show_rug=False,
-        colors=["#1f77b4"]
+    fig = go.Figure()
+    fig.add_trace(
+        go.Histogram(
+            x=rets_arr,
+            name="Returns",
+            histnorm="probability density",
+            xbins=dict(size=bin_size),
+            marker=dict(color="#1f77b4"),
+            opacity=0.7,
+        )
     )
 
-    # Find max y to draw lines
-    max_y = max([max(trace.y) for trace in fig.data if hasattr(trace, 'y') and trace.y is not None])
+    x_kde = None
+    y_kde = None
+    if len(rets_arr) > 1 and data_max > data_min:
+        x_kde = np.linspace(data_min, data_max, 500)
+        y_kde = gaussian_kde(rets_arr)(x_kde)
+        fig.add_trace(
+            go.Scatter(
+                x=x_kde,
+                y=y_kde,
+                mode="lines",
+                name="Returns",
+                line=dict(color="#1f77b4", width=2),
+                showlegend=False,
+            )
+        )
+
+    # Find max y to draw vertical VaR/CVaR lines
+    hist_counts, _ = np.histogram(rets_arr, bins=50, density=True)
+    max_y = float(np.max(hist_counts)) if len(hist_counts) > 0 else 1.0
+    if y_kde is not None and len(y_kde) > 0:
+        max_y = max(max_y, float(np.max(y_kde)))
 
     # Add VaR line
     fig.add_trace(
@@ -701,12 +728,7 @@ def plot_return_histogram(
     )
 
     # Shade the tail region
-    # Find KDE trace (it's a scatter trace added by create_distplot)
-    kde_trace = next((trace for trace in fig.data if getattr(trace, 'type', '') == 'scatter' and getattr(trace, 'mode', '') == "lines" and getattr(trace, 'name', '') == "Returns"), None)
-    if kde_trace is not None:
-        x_kde = np.array(kde_trace.x)
-        y_kde = np.array(kde_trace.y)
-
+    if x_kde is not None and y_kde is not None:
         tail_mask = x_kde <= var_threshold
         x_tail = x_kde[tail_mask]
         y_tail = y_kde[tail_mask]

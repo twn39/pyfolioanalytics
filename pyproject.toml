@@ -3,7 +3,7 @@ name = "pyfolioanalytics"
 version = "0.3.1"
 description = "High-fidelity Python implementation of R PortfolioAnalytics — portfolio optimisation, risk measures, and moment estimation with cross-validated mathematical parity."
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
 authors = [
     { name = "curry tang", email = "twn39@163.com" }
 ]
@@ -15,7 +15,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Financial and Insurance Industry",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
@@ -44,7 +43,7 @@ Repository = "https://github.com/twn39/pyfolioanalytics"
 "Bug Tracker" = "https://github.com/twn39/pyfolioanalytics/issues"
 
 [build-system]
-requires = ["uv_build>=0.9.26,<0.10.0"]
+requires = ["uv_build>=0.9.26,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]

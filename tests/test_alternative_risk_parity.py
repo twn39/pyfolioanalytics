@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from pyfolioanalytics.optimize import optimize_portfolio
 from pyfolioanalytics.portfolio import Portfolio
@@ -23,6 +24,7 @@ def test_numerical_risk_contribution_euler(stocks_data):
     assert np.isclose(np.sum(rc_mad), total_mad, rtol=1e-5)
 
 
+@pytest.mark.filterwarnings("ignore:Solution may be inaccurate:UserWarning")
 def test_cvar_risk_parity(stocks_data):
     # Setup simple data
     R = stocks_data.iloc[:, :4]
@@ -73,6 +75,7 @@ def test_mad_risk_parity(stocks_data):
     np.testing.assert_allclose(pct_contrib, target, atol=0.05)
 
 
+@pytest.mark.filterwarnings("ignore:Solution may be inaccurate:UserWarning")
 def test_evar_risk_parity(stocks_data):
     R = stocks_data.iloc[:, :4]
     port = Portfolio(assets=list(R.columns))

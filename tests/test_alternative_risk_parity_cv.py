@@ -1,10 +1,12 @@
 import numpy as np
+import pytest
 import riskfolio as rp
 
 from pyfolioanalytics.optimize import optimize_portfolio
 from pyfolioanalytics.portfolio import Portfolio
 
 
+@pytest.mark.filterwarnings("ignore:Solution may be inaccurate:UserWarning")
 def test_cvar_risk_parity_cv(stocks_data):
     """
     Cross-validate CVaR Equal Risk Contribution (ERC) with Riskfolio-Lib.
