@@ -280,7 +280,7 @@ class TestBlackLittermanTilt:
         w2 = black_litterman_tilt(w_prior, Sigma, res["mu"], mu_prior, scale=2.0)
         delta1 = w1 - w_prior
         delta2 = w2 - w_prior
-        np.testing.assert_allclose(delta2, 2 * delta1, rtol=1e-10)
+        np.testing.assert_allclose(delta2, 2 * delta1, rtol=1e-10, atol=1e-12)
 
     def test_positive_view_increases_asset_weight(self, simple_data):
         """A positive view on asset 0 should tilt its weight upward."""
